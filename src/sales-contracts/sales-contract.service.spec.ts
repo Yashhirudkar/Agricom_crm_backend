@@ -652,4 +652,190 @@ describe('SalesContractService - Rail Freight / Wagon divisibility exception', (
       );
     });
   });
+
+  describe('Contract Number auto-generation, preservation, and shipment consistency', () => {
+    it('create() auto-generates Contract No. for Enquiry -> Sales Contract with Agricom seller and keeps shipmentReference consistent', async () => {
+      jest.spyOn(Enquiry, 'findByPk').mockResolvedValue({
+        id: 'enq-uuid-1',
+        partnerId: 4752,
+        brokerId: null,
+        transportDetails: [],
+      } as any);
+      jest.spyOn(Partner, 'findOne').mockImplementation(async (opts: any) => {
+        if (opts?.where?.id === 431) {
+          return { id: 431, entityName: 'AGRICOM IMPEX' } as any;
+        }
+        return { id: 4752, entityName: 'AL HDHD LLAMAL ALTJARYT L.L.C' } as any;
+      });
+
+      mockSequelize.query
+        .mockResolvedValueOnce([]) // pg_advisory_xact_lock
+        .mockResolvedValueOnce([{ contract_number: 'EA.2752627' }]) // existing numbers
+        .mockResolvedValueOnce([]); // exportCommercialCode
+
+      const dto = {
+        ...baseDto('sea', 88, 22, [
+          { shipmentNo: 1, shipmentDate: '2026-12-15', quantity: 88, noOfContainers: 4 },
+        ]),
+        enquiryId: 'enq-uuid-1',
+        sellerId: 431,
+        buyerId: 4752,
+        contractNumber: undefined,
+      };
+
+      const created = await service.create(dto, { companyId: 1, userId: 1 });
+      expect(created.contractNumber).toBe('AA.2792627');
+      const createdShipments = mockShipmentModel.bulkCreate.mock.calls[0][0];
+      expect(createdShipments[0].shipmentReference).toBe('AA.2792627/1/C4/DEC/26');
+    });
+
+    it('create() keeps Direct Sales Contract creation (no enquiryId) manual-only even for Agricom sellers', async () => {
+      jest.spyOn(Partner, 'findOne').mockResolvedValue({
+        id: 4590,
+        entityName: 'AGRICOM IMPEX PVT LTD',
+      } as any);
+      mockSequelize.query.mockResolvedValueOnce([]);
+
+      const dto = {
+        ...baseDto('sea', 88, 22, [
+          { shipmentNo: 1, shipmentDate: '2026-12-15', quantity: 88, noOfContainers: 4 },
+        ]),
+        sellerId: 4590,
+        buyerId: 4752,
+        contractNumber: 'manual-direct-001',
+      };
+
+      const created = await service.create(dto, { companyId: 1, userId: 1 });
+      expect(created.contractNumber).toBe('MANUAL-DIRECT-001');
+      const createdShipments = mockShipmentModel.bulkCreate.mock.calls[0][0];
+      expect(createdShipments[0].shipmentReference).toBe('MANUAL-DIRECT-001/1/C4/DEC/26');
+    });
+
+    it('create() rejects Direct Sales Contract without manual Contract No.', async () => {
+      jest.spyOn(Partner, 'findOne').mockResolvedValue({
+        id: 4590,
+        entityName: 'AGRICOM IMPEX PVT LTD',
+      } as any);
+
+      const dto = {
+        ...baseDto('sea', 88, 22, [
+          { shipmentNo: 1, shipmentDate: '2026-12-15', quantity: 88, noOfContainers: 4 },
+        ]),
+        sellerId: 4590,
+        buyerId: 4752,
+        contractNumber: '',
+      };
+
+      await expect(service.create(dto, { companyId: 1, userId: 1 })).rejects.toThrow(
+        'Contract No. is required.',
+      );
+    });
+
+    it('getNextContractNumber() returns preview for Agricom seller and null for non-Agricom seller', async () => {
+      jest.spyOn(Partner, 'findOne').mockImplementation(async (opts: any) => {
+        if (opts?.where?.id === 4590) {
+          return { id: 4590, entityName: 'AGRICOM IMPEX PVT LTD' } as any;
+        }
+        if (opts?.where?.id === 4624) {
+          return { id: 4624, entityName: 'ACE TRADE LINK' } as any;
+        }
+        return { id: 4752, entityName: 'BAK-ROL SP. Z O.O' } as any;
+      });
+      mockSequelize.query.mockResolvedValueOnce([{ contract_number: 'agpl.2112627' }]);
+
+      const agricomRes = await service.getNextContractNumber(4590, 4752, '2026-2027', 1);
+      expect(agricomRes).toEqual({ contractNo: 'AGPL.2152627' });
+
+      const manualRes = await service.getNextContractNumber(4624, 4752, '2026-2027', 1);
+      expect(manualRes).toBeNull();
+    });
+
+    it('update() preserves auto-generated Contract No. and rejects manual overwriting', async () => {
+      const mockExistingContract: any = {
+        id: 101,
+        companyId: 1,
+        enquiryId: 'enq-uuid-1',
+        sellerId: 431,
+        seller: { id: 431, entityName: 'AGRICOM IMPEX' },
+        contractNumber: 'EA.2752627',
+        totalQuantity: 88,
+        totalAmount: 44000,
+        status: 'Active',
+        printOverrides: {},
+        update: jest.fn().mockResolvedValue(true),
+      };
+      jest.spyOn(service, 'findOne').mockResolvedValue(mockExistingContract);
+
+      await expect(
+        service.update(
+          101,
+          { contractNumber: 'MANUAL-OVERWRITE' } as any,
+          { companyId: 1, userId: 1 },
+        ),
+      ).rejects.toThrow('Auto-generated Contract No. cannot be overwritten.');
+
+      await service.update(
+        101,
+        {
+          contractNumber: 'EA.2752627',
+          shipments: [
+            { shipmentNo: 1, shipmentDate: '2026-12-15', quantity: 88, noOfContainers: 4 },
+          ],
+        } as any,
+        { companyId: 1, userId: 1 },
+      );
+
+      expect(mockExistingContract.update).toHaveBeenCalledTimes(1);
+      const updateArg = mockExistingContract.update.mock.calls[0][0];
+      expect(updateArg.contractNumber).toBeUndefined();
+      expect(mockShipmentModel.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          shipmentReference: 'EA.2752627/1/C4/DEC/26',
+        }),
+        expect.anything(),
+      );
+    });
+
+    it('update() allows manual Contract No. changes and syncs existing shipment references', async () => {
+      const mockExistingContract: any = {
+        id: 102,
+        companyId: 1,
+        enquiryId: null,
+        sellerId: 4624,
+        seller: { id: 4624, entityName: 'ACE TRADE LINK' },
+        contractNumber: 'OLD-MAN-001',
+        totalQuantity: 88,
+        totalAmount: 44000,
+        status: 'Draft',
+        printOverrides: {},
+        update: jest.fn().mockResolvedValue(true),
+      };
+      const mockExistingShipment: any = {
+        id: 501,
+        shipmentNo: 1,
+        noOfContainers: 4,
+        shipmentDate: '2026-12-15',
+        quantity: 88,
+        status: 'Scheduled',
+        update: jest.fn().mockResolvedValue(true),
+      };
+      jest.spyOn(service, 'findOne').mockResolvedValue(mockExistingContract);
+      mockShipmentModel.findAll.mockResolvedValueOnce([mockExistingShipment]);
+
+      await service.update(
+        102,
+        { contractNumber: 'new-man-002' } as any,
+        { companyId: 1, userId: 1 },
+      );
+
+      expect(mockExistingContract.update).toHaveBeenCalledWith(
+        expect.objectContaining({ contractNumber: 'NEW-MAN-002' }),
+        expect.anything(),
+      );
+      expect(mockExistingShipment.update).toHaveBeenCalledWith(
+        { shipmentReference: 'NEW-MAN-002/1/C4/DEC/26' },
+        expect.anything(),
+      );
+    });
+  });
 });

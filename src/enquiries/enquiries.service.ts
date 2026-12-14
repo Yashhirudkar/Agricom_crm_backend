@@ -26,6 +26,7 @@ import { Partner } from '../masters/partner/partner.model';
 import { Product } from '../masters/product/product.model';
 import { PackingType } from '../masters/bag-specs/models/packing-type.model';
 import { User } from '../users/models/user.model';
+import { Company } from '../companies/models/company.model';
 import { buildPagination } from '../masters/common/pagination.helper';
 import { buildSearchQuery } from '../masters/common/search.helper';
 import { buildPaginatedResponse } from '../masters/common/response.helper';
@@ -105,6 +106,12 @@ const INCLUDE_RELATIONS = [
     model: BusinessTransaction,
     as: 'businessTransaction',
     attributes: ['id', 'businessReference'],
+    required: false,
+  },
+  {
+    model: Company,
+    as: 'company',
+    attributes: ['id', 'name', 'legalName'],
     required: false,
   },
   {

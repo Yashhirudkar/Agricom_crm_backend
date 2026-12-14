@@ -28,6 +28,7 @@ import { QuerySalesContractDto } from './dto/query-sales-contract.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../rbac/guards/permissions.guard';
 import { RequirePermission } from '../rbac/decorators/require-permission.decorator';
+import { RequireAnyPermission } from '../rbac/decorators/require-any-permission.decorator';
 import { AuditLog } from '../audit/decorators/audit-log.decorator';
 
 @UseGuards(JwtAuthGuard, PermissionsGuard)
@@ -68,11 +69,12 @@ export class SalesContractController {
    * regenerated atomically on the backend during contract creation.
    */
   @Get('next-number')
-  @RequirePermission('sales-contract:view')
+  @RequireAnyPermission('sales-contract:view', 'sales-contract:create')
   async getNextContractNumber(
     @Query('sellerId') sellerIdStr: string,
     @Query('buyerId') buyerIdStr: string,
     @Query('financialYear') financialYear: string,
+    @Query('companyId') companyIdStr: string | undefined,
     @Req() req: any,
   ) {
     if (!sellerIdStr || !buyerIdStr || !financialYear) {
@@ -87,10 +89,15 @@ export class SalesContractController {
         'sellerId and buyerId must be valid integers.',
       );
     }
+    const parsedCompanyId = companyIdStr ? parseInt(companyIdStr, 10) : undefined;
+    const companyId =
+      req.user?.companyId ??
+      (parsedCompanyId && !isNaN(parsedCompanyId) ? parsedCompanyId : undefined);
     const result = await this.service.getNextContractNumber(
       sellerId,
       buyerId,
       financialYear,
+      companyId,
     );
     if (result === null) {
       // Not an Agricom seller — return null so frontend knows no auto-number applies
