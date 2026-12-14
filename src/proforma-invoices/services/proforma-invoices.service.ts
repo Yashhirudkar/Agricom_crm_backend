@@ -65,9 +65,11 @@ export class ProformaInvoicesService {
 
   private resolveContractCode(contract: SalesContract | any): string {
     const raw = String(
-      contract?.exportCommercialCode || contract?.contractNumber || 'SC',
+      contract?.contractNumber || contract?.exportCommercialCode || 'SC',
     ).trim();
-    const cleaned = raw
+    // Strip leading buyer/seller alpha prefix (e.g., "EA.2752627" -> "2752627")
+    const withoutPrefix = raw.replace(/^[A-Za-z]+[._-]*/, '');
+    const cleaned = (withoutPrefix || raw)
       .replace(/[^A-Za-z0-9._-]+/g, '-')
       .replace(/^-+|-+$/g, '');
     return cleaned || 'SC';
@@ -76,7 +78,8 @@ export class ProformaInvoicesService {
   private async generateNextPiNumber(
     companyId: number | null,
     contractCode: string,
-    transaction: Transaction,
+    transaction?: Transaction,
+    excludePiId?: number,
   ): Promise<{ piNumber: string; sequenceNumber: number }> {
     const seqWhere: any = { prefix: 'PI' };
     if (companyId) {
@@ -86,7 +89,7 @@ export class ProformaInvoicesService {
     let seqRecord = await this.sequenceModel.findOne({
       where: seqWhere,
       transaction,
-      lock: transaction.LOCK.UPDATE,
+      lock: transaction ? transaction.LOCK.UPDATE : undefined,
     });
 
     let nextSeq: number;
@@ -98,29 +101,53 @@ export class ProformaInvoicesService {
           prefix: 'PI',
           currentSequence: 1,
           paddingLength: 3,
-          formatPattern: '{PREFIX}-{SEQ}-{CONTRACT}',
+          formatPattern: '{PREFIX}-{CONTRACT}',
         } as any,
         { transaction },
       );
     } else {
       nextSeq = (seqRecord.currentSequence || 0) + 1;
-      await seqRecord.update({ currentSequence: nextSeq }, { transaction });
+      await seqRecord.update(
+        { currentSequence: nextSeq, formatPattern: '{PREFIX}-{CONTRACT}' },
+        { transaction },
+      );
     }
 
-    const padLen = seqRecord.paddingLength || 3;
-    const seqStr = String(nextSeq).padStart(padLen, '0');
-    const pattern = seqRecord.formatPattern || '{PREFIX}-{SEQ}-{CONTRACT}';
-    let piNumber = pattern
-      .replace('{PREFIX}', seqRecord.prefix || 'PI')
-      .replace('{SEQ}', seqStr)
-      .replace('{CONTRACT}', contractCode || 'SC');
+    const prefix = (seqRecord.prefix || 'PI').trim();
+    const baseCode = contractCode || 'SC';
+    const basePiNumber = `${prefix}-${baseCode}`;
 
-    const exists = await this.piModel.findOne({
-      where: { piNumber },
+    let piNumber = basePiNumber;
+    const whereCheck: any = { piNumber };
+    if (excludePiId) {
+      whereCheck.id = { [Op.ne]: excludePiId };
+    }
+    const existing = await this.piModel.findOne({
+      where: whereCheck,
       transaction,
     });
-    if (exists) {
-      piNumber = `${piNumber}-${Date.now().toString().slice(-4)}`;
+
+    if (existing) {
+      let suffix = 2;
+      while (suffix <= 50) {
+        const candidate = `${basePiNumber}-${String(suffix).padStart(2, '0')}`;
+        const dupWhere: any = { piNumber: candidate };
+        if (excludePiId) {
+          dupWhere.id = { [Op.ne]: excludePiId };
+        }
+        const dup = await this.piModel.findOne({
+          where: dupWhere,
+          transaction,
+        });
+        if (!dup) {
+          piNumber = candidate;
+          break;
+        }
+        suffix++;
+      }
+      if (piNumber === basePiNumber) {
+        piNumber = `${basePiNumber}-${Date.now().toString().slice(-4)}`;
+      }
     }
 
     return { piNumber, sequenceNumber: nextSeq };
@@ -419,7 +446,8 @@ export class ProformaInvoicesService {
       signatureUrl: contract.sellerSignature || null,
       stampUrl: contract.sellerCompanySeal || null,
       signatoryName: contract.sellerAuthorizedSignatory || null,
-      remarks: contract.remarks || null,
+      declaration: null,
+      remarks: null,
       metadata: {
         hsCode: String(primaryItem?.product?.hsCode || '').trim() || null,
         deliveryTerms: contract.shipmentType?.name || null,
@@ -437,9 +465,115 @@ export class ProformaInvoicesService {
     };
   }
 
+  private mergeRegeneratedPayload(
+    existing: ProformaInvoice,
+    mapped: Record<string, any>,
+  ): Record<string, any> {
+    const existingMeta: Record<string, any> =
+      (existing.metadata && typeof existing.metadata === 'object'
+        ? existing.metadata
+        : {}) as Record<string, any>;
+    const overrides: Record<string, boolean> =
+      (existingMeta.manualOverrides &&
+      typeof existingMeta.manualOverrides === 'object'
+        ? existingMeta.manualOverrides
+        : {}) as Record<string, boolean>;
+
+    const nextMeta: Record<string, any> = {
+      ...(mapped.metadata || {}),
+      manualOverrides: { ...overrides },
+    };
+
+    const nextPayload: Record<string, any> = {
+      ...mapped,
+      metadata: nextMeta,
+    };
+
+    const pickColumn = (key: string) => {
+      if (overrides[key]) {
+        nextPayload[key] = (existing as any)[key];
+      }
+    };
+
+    const pickMetaKey = (key: string) => {
+      if (overrides[key] && existingMeta[key] !== undefined) {
+        nextMeta[key] = existingMeta[key];
+      }
+    };
+
+    [
+      'piDate',
+      'exporterRef',
+      'sellerDetails',
+      'buyerDetails',
+      'brokerDetails',
+      'originCountry',
+      'destination',
+      'incoterm',
+      'transportMode',
+      'paymentTerms',
+      'declaration',
+      'remarks',
+      'signatureUrl',
+      'stampUrl',
+      'signatoryName',
+      'signatoryDesignation',
+      'bankDetails',
+      'contractNumber',
+      'businessRef',
+      'contractDate',
+    ].forEach(pickColumn);
+
+    [
+      'consigneeDetails',
+      'notifyPartyDetails',
+      'buyerOtherThanConsignee',
+      'carriageBy',
+      'truckNo',
+      'vesselVoyageName',
+      'placeOfReceiptByPreCarrier',
+      'placeOfLoading',
+      'placeOfUnloading',
+      'countryOfFinalDestination',
+      'deliveryText',
+      'termsOfDeliveryPayment',
+      'hsCode',
+      'additionalNotes',
+      'sellerOrderNo',
+      'sellerOrderDate',
+      'otherRef',
+    ].forEach(pickMetaKey);
+
+    if (overrides.consigneeDetails) {
+      nextPayload.buyerDetails = existing.buyerDetails;
+    }
+    if (overrides.carriageBy) {
+      nextPayload.transportMode = existing.transportMode;
+    }
+    if (overrides.deliveryText) {
+      nextPayload.incoterm = existing.incoterm;
+    }
+
+    if (overrides.goodsItems && Array.isArray(existing.goodsItems)) {
+      const freshItems = Array.isArray(mapped.goodsItems) ? mapped.goodsItems : [];
+      nextPayload.goodsItems = existing.goodsItems.map((oldItem: any, idx: number) => {
+        const fresh = freshItems[idx];
+        return {
+          ...oldItem,
+          quantity: fresh ? Number(fresh.quantity ?? oldItem.quantity ?? 0) : Number(oldItem.quantity ?? 0),
+          rate: fresh ? Number(fresh.rate ?? oldItem.rate ?? 0) : Number(oldItem.rate ?? 0),
+          amount: fresh ? Number(fresh.amount ?? oldItem.amount ?? 0) : Number(oldItem.amount ?? 0),
+        };
+      });
+    }
+
+    return nextPayload;
+  }
+
   /**
    * Auto-creates a Proforma Invoice (or syncs an existing Draft PI) from a Sales Contract.
-   * Non-Draft PIs (Issued, Advance Pending, Advance Received, Closed) are never overwritten.
+   * Non-Draft PIs (Issued, Advance Pending, Advance Received, Closed) are never overwritten
+   * unless forceRegenerate is requested explicitly by the user.
    */
   async syncOrCreateFromSalesContract(
     salesContractId: number,
@@ -447,15 +581,19 @@ export class ProformaInvoicesService {
     options?: {
       requireAdvanceValidation?: boolean;
       onlyIfDraftExists?: boolean;
+      forceRegenerate?: boolean;
+      targetPiId?: number;
       advancePercentage?: number | null;
       transaction?: Transaction;
     },
   ): Promise<ProformaInvoice | null> {
     const piFindOpts = {
-      where: {
-        salesContractId,
-        status: { [Op.ne]: 'Cancelled' },
-      },
+      where: options?.targetPiId
+        ? { id: options.targetPiId }
+        : {
+            salesContractId,
+            status: { [Op.ne]: 'Cancelled' },
+          },
       order: [['id', 'DESC']] as any,
       transaction: options?.transaction,
     };
@@ -463,7 +601,7 @@ export class ProformaInvoicesService {
     let contract: SalesContract;
     let existing: ProformaInvoice | null;
 
-    if (!options?.requireAdvanceValidation) {
+    if (!options?.requireAdvanceValidation && !options?.forceRegenerate) {
       existing = await this.piModel.findOne(piFindOpts);
       if (existing && existing.status !== 'Draft') {
         return existing;
@@ -492,8 +630,8 @@ export class ProformaInvoicesService {
     }
 
     if (existing) {
-      // Lock automatic synchronization once PI moves past Draft
-      if (existing.status !== 'Draft') {
+      // Lock automatic SC synchronization once PI moves past Draft, unless user explicitly triggered Regenerate
+      if (existing.status !== 'Draft' && !options?.forceRegenerate) {
         return existing;
       }
 
@@ -501,14 +639,34 @@ export class ProformaInvoicesService {
         contract,
         options?.advancePercentage,
       );
+      const merged = this.mergeRegeneratedPayload(existing, mapped);
+      const contractCode = this.resolveContractCode(contract);
+      const expectedBase = `PI-${contractCode}`;
+      let nextPiNumberUpdate: Record<string, any> = {};
+      if (
+        existing.piNumber &&
+        existing.piNumber !== expectedBase &&
+        !existing.piNumber.startsWith(`${expectedBase}-`)
+      ) {
+        const companyId = contract.companyId ?? this.resolveCompanyId(user);
+        const generated = await this.generateNextPiNumber(
+          companyId,
+          contractCode,
+          options?.transaction,
+          existing.id,
+        );
+        nextPiNumberUpdate = { piNumber: generated.piNumber };
+      }
+
       await existing.update(
         {
-          ...mapped,
+          ...merged,
+          ...nextPiNumberUpdate,
           updatedBy: user?.id ?? existing.updatedBy,
         },
         { transaction: options?.transaction },
       );
-      return existing;
+      return this.findOne(existing.id, user);
     }
 
     if (options?.onlyIfDraftExists) {
@@ -688,31 +846,202 @@ export class ProformaInvoicesService {
 
   async update(id: number, dto: UpdateProformaInvoiceDto, user: any) {
     const pi = await this.findOne(id, user);
-    if (pi.status !== 'Draft') {
+    if (pi.status === 'Cancelled' || pi.status === 'Closed') {
       throw new BadRequestException(
-        'Only Draft Proforma Invoices can be edited.',
+        `Cannot edit a ${pi.status} Proforma Invoice.`,
       );
     }
 
-    const nextTotal =
-      dto.totalAmount !== undefined
-        ? Number(dto.totalAmount)
-        : dto.quantity !== undefined || dto.unitPrice !== undefined
-          ? Number(dto.quantity ?? pi.quantity) *
-            Number(dto.unitPrice ?? pi.unitPrice)
-          : Number(pi.totalAmount);
+    // Rule #4: Contract Value and Advance Amount are calculated automatically from Sales Contract
+    // and cannot be manually overwritten inside PI Edit Mode.
+    const lockedContractValue = Number(pi.contractValue ?? pi.totalAmount ?? 0);
+    const lockedAdvancePct =
+      pi.salesContract?.advancePercentage != null
+        ? Number(pi.salesContract.advancePercentage)
+        : Number(pi.advancePercentage ?? 0);
+    const amounts = calculateAdvanceAmounts(lockedContractValue, lockedAdvancePct);
 
-    const nextAdvancePct =
-      dto.advancePercentage !== undefined
-        ? Number(dto.advancePercentage)
-        : dto.paymentTerms !== undefined
-          ? parseAdvancePaymentTerm(dto.paymentTerms).advancePercentage
-          : Number(pi.advancePercentage);
+    const existingMeta: Record<string, any> =
+      (pi.metadata && typeof pi.metadata === 'object' ? pi.metadata : {}) as Record<
+        string,
+        any
+      >;
+    const existingOverrides: Record<string, boolean> =
+      (existingMeta.manualOverrides &&
+      typeof existingMeta.manualOverrides === 'object'
+        ? existingMeta.manualOverrides
+        : {}) as Record<string, boolean>;
 
-    const amounts = calculateAdvanceAmounts(nextTotal, nextAdvancePct);
+    const nextOverrides: Record<string, boolean> = {
+      ...existingOverrides,
+      ...(dto.manualOverrides || {}),
+    };
+
+    const markOverrideIfProvided = (dtoKey: string, overrideKey = dtoKey) => {
+      if (
+        (dto as any)[dtoKey] !== undefined &&
+        dto.manualOverrides?.[overrideKey] === undefined
+      ) {
+        nextOverrides[overrideKey] = true;
+      }
+    };
+
+    [
+      ['piDate', 'piDate'],
+      ['exporterRef', 'exporterRef'],
+      ['contractNumber', 'contractNumber'],
+      ['businessRef', 'businessRef'],
+      ['otherRef', 'otherRef'],
+      ['contractDate', 'contractDate'],
+      ['sellerDetails', 'sellerDetails'],
+      ['consigneeDetails', 'consigneeDetails'],
+      ['buyerDetails', 'consigneeDetails'],
+      ['notifyPartyDetails', 'notifyPartyDetails'],
+      ['buyerOtherThanConsignee', 'buyerOtherThanConsignee'],
+      ['brokerDetails', 'brokerDetails'],
+      ['carriageBy', 'carriageBy'],
+      ['transportMode', 'carriageBy'],
+      ['truckNo', 'truckNo'],
+      ['vesselVoyageName', 'vesselVoyageName'],
+      ['placeOfReceiptByPreCarrier', 'placeOfReceiptByPreCarrier'],
+      ['placeOfLoading', 'placeOfLoading'],
+      ['placeOfUnloading', 'placeOfUnloading'],
+      ['destination', 'destination'],
+      ['originCountry', 'originCountry'],
+      ['countryOfFinalDestination', 'countryOfFinalDestination'],
+      ['deliveryText', 'deliveryText'],
+      ['incoterm', 'deliveryText'],
+      ['paymentTerms', 'paymentTerms'],
+      ['termsOfDeliveryPayment', 'termsOfDeliveryPayment'],
+      ['hsCode', 'hsCode'],
+      ['goodsItems', 'goodsItems'],
+      ['bankDetails', 'bankDetails'],
+      ['declaration', 'declaration'],
+      ['remarks', 'remarks'],
+      ['additionalNotes', 'additionalNotes'],
+      ['signatoryName', 'signatoryName'],
+      ['signatoryDesignation', 'signatoryDesignation'],
+      ['signatureUrl', 'signatureUrl'],
+      ['stampUrl', 'stampUrl'],
+    ].forEach(([dKey, oKey]) => markOverrideIfProvided(dKey, oKey));
+
+    // Preserve numeric contract amounts on each goods item while updating editable text fields
+    const existingItems = Array.isArray(pi.goodsItems) ? pi.goodsItems : [];
+    const nextGoodsItems = Array.isArray(dto.goodsItems)
+      ? dto.goodsItems.map((item: any, idx: number) => {
+          const orig = existingItems[idx];
+          return {
+            ...item,
+            quantity: orig ? Number(orig.quantity ?? 0) : Number(item.quantity ?? 0),
+            rate: orig ? Number(orig.rate ?? 0) : Number(item.rate ?? 0),
+            amount: orig ? Number(orig.amount ?? 0) : Number(item.amount ?? 0),
+          };
+        })
+      : pi.goodsItems;
+
+    const nextMeta: Record<string, any> = {
+      ...existingMeta,
+      ...(dto.metadata && typeof dto.metadata === 'object' ? dto.metadata : {}),
+      ...(dto.consigneeDetails !== undefined
+        ? { consigneeDetails: dto.consigneeDetails }
+        : {}),
+      ...(dto.notifyPartyDetails !== undefined
+        ? { notifyPartyDetails: dto.notifyPartyDetails }
+        : {}),
+      ...(dto.buyerOtherThanConsignee !== undefined
+        ? { buyerOtherThanConsignee: dto.buyerOtherThanConsignee }
+        : {}),
+      ...(dto.carriageBy !== undefined ? { carriageBy: dto.carriageBy } : {}),
+      ...(dto.truckNo !== undefined ? { truckNo: dto.truckNo } : {}),
+      ...(dto.vesselVoyageName !== undefined
+        ? { vesselVoyageName: dto.vesselVoyageName }
+        : {}),
+      ...(dto.placeOfReceiptByPreCarrier !== undefined
+        ? { placeOfReceiptByPreCarrier: dto.placeOfReceiptByPreCarrier }
+        : {}),
+      ...(dto.placeOfLoading !== undefined
+        ? { placeOfLoading: dto.placeOfLoading }
+        : {}),
+      ...(dto.placeOfUnloading !== undefined
+        ? { placeOfUnloading: dto.placeOfUnloading }
+        : {}),
+      ...(dto.countryOfFinalDestination !== undefined
+        ? { countryOfFinalDestination: dto.countryOfFinalDestination }
+        : {}),
+      ...(dto.deliveryText !== undefined
+        ? { deliveryText: dto.deliveryText }
+        : {}),
+      ...(dto.termsOfDeliveryPayment !== undefined
+        ? { termsOfDeliveryPayment: dto.termsOfDeliveryPayment }
+        : {}),
+      ...(dto.hsCode !== undefined ? { hsCode: dto.hsCode } : {}),
+      ...(dto.additionalNotes !== undefined
+        ? { additionalNotes: dto.additionalNotes }
+        : {}),
+      ...(dto.otherRef !== undefined ? { otherRef: dto.otherRef } : {}),
+      manualOverrides: nextOverrides,
+    };
+
+    const resolvedDestination =
+      dto.destination !== undefined
+        ? dto.destination
+        : dto.countryOfFinalDestination !== undefined
+          ? dto.countryOfFinalDestination
+          : pi.destination;
 
     await pi.update({
-      ...dto,
+      ...(dto.piDate !== undefined ? { piDate: dto.piDate } : {}),
+      ...(dto.exporterRef !== undefined ? { exporterRef: dto.exporterRef } : {}),
+      ...(dto.contractNumber !== undefined
+        ? { contractNumber: dto.contractNumber }
+        : {}),
+      ...(dto.businessRef !== undefined ? { businessRef: dto.businessRef } : {}),
+      ...(dto.contractDate !== undefined ? { contractDate: dto.contractDate } : {}),
+      ...(dto.sellerDetails !== undefined
+        ? { sellerDetails: dto.sellerDetails }
+        : {}),
+      ...(dto.buyerDetails !== undefined
+        ? { buyerDetails: dto.buyerDetails }
+        : dto.consigneeDetails !== undefined
+          ? { buyerDetails: dto.consigneeDetails }
+          : {}),
+      ...(dto.brokerDetails !== undefined
+        ? { brokerDetails: dto.brokerDetails }
+        : {}),
+      ...(dto.origin !== undefined ? { origin: dto.origin } : {}),
+      ...(dto.quality !== undefined ? { quality: dto.quality } : {}),
+      ...(dto.marking !== undefined ? { marking: dto.marking } : {}),
+      ...(dto.packingType !== undefined ? { packingType: dto.packingType } : {}),
+      ...(dto.bagType !== undefined ? { bagType: dto.bagType } : {}),
+      ...(dto.productName !== undefined ? { productName: dto.productName } : {}),
+      ...(dto.originCountry !== undefined
+        ? { originCountry: dto.originCountry }
+        : {}),
+      destination: resolvedDestination,
+      ...(dto.incoterm !== undefined
+        ? { incoterm: dto.incoterm }
+        : dto.deliveryText !== undefined
+          ? { incoterm: dto.deliveryText }
+          : {}),
+      ...(dto.transportMode !== undefined
+        ? { transportMode: dto.transportMode }
+        : dto.carriageBy !== undefined
+          ? { transportMode: dto.carriageBy }
+          : {}),
+      ...(dto.paymentTerms !== undefined ? { paymentTerms: dto.paymentTerms } : {}),
+      goodsItems: nextGoodsItems,
+      ...(dto.bankDetails !== undefined ? { bankDetails: dto.bankDetails } : {}),
+      ...(dto.declaration !== undefined ? { declaration: dto.declaration } : {}),
+      ...(dto.remarks !== undefined ? { remarks: dto.remarks } : {}),
+      ...(dto.signatureUrl !== undefined ? { signatureUrl: dto.signatureUrl } : {}),
+      ...(dto.stampUrl !== undefined ? { stampUrl: dto.stampUrl } : {}),
+      ...(dto.signatoryName !== undefined
+        ? { signatoryName: dto.signatoryName }
+        : {}),
+      ...(dto.signatoryDesignation !== undefined
+        ? { signatoryDesignation: dto.signatoryDesignation }
+        : {}),
+      metadata: nextMeta,
       contractValue: amounts.contractValue,
       totalAmount: amounts.totalAmount,
       advancePercentage: amounts.advancePercentage,
@@ -722,7 +1051,7 @@ export class ProformaInvoicesService {
       updatedBy: user?.id ?? pi.updatedBy,
     } as any);
 
-    return pi;
+    return this.findOne(id, user);
   }
 
   async updateStatus(id: number, status: string, user: any) {
@@ -759,12 +1088,15 @@ export class ProformaInvoicesService {
         'Cannot regenerate Proforma Invoice without a linked Sales Contract.',
       );
     }
-    if (pi.status !== 'Draft' && pi.status !== 'Cancelled') {
+    if (pi.status === 'Cancelled' || pi.status === 'Closed') {
       throw new BadRequestException(
-        'Only Draft or Cancelled Proforma Invoices can be regenerated.',
+        `Cannot regenerate a ${pi.status} Proforma Invoice.`,
       );
     }
 
-    return this.syncOrCreateFromSalesContract(pi.salesContractId, user);
+    return this.syncOrCreateFromSalesContract(pi.salesContractId, user, {
+      forceRegenerate: true,
+      targetPiId: pi.id,
+    });
   }
 }
