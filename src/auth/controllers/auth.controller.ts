@@ -417,6 +417,15 @@ export class AuthController {
       if (isSuperAdmin || isClientAdmin) return true;
       // Special flag for always-visible items
       if (item.permission_link === 'always:allow') return true;
+      // Proforma Invoices are generated from Sales Contracts, so users
+      // with any Sales Contract permission can also access this menu.
+      if (item.route === '/documents/proforma-invoices') {
+        const hasSalesContractPermission = userPermissions.some((perm) => {
+          const [resource] = perm.split(':');
+          return isResourceMatch('sales_contract', resource);
+        });
+        if (hasSalesContractPermission) return true;
+      }
       // Workspace folder items with no permission_link are always visible
       // (covers Workspace > Dashboard, Profile, Holidays, Tasks)
       if (!item.permission_link && folderName === 'Workspace') return true;

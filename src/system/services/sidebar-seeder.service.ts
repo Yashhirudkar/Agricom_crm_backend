@@ -3,6 +3,7 @@ import { InjectModel } from '@nestjs/sequelize';
 import { SidebarFolder } from '../models/sidebar-folder.model';
 import { SidebarItem } from '../models/sidebar-item.model';
 import { measureStartupStep } from '../../common/startup-timing';
+import { invalidateSidebarCache } from './system.service';
 
 @Injectable()
 export class SidebarSeederService implements OnApplicationBootstrap {
@@ -35,6 +36,7 @@ export class SidebarSeederService implements OnApplicationBootstrap {
         await this.syncReportsSidebarItem();
         await this.syncDocumentsSidebarItem();
         await this.syncAccountsSidebarItems();
+        invalidateSidebarCache();
       } catch (error) {
         this.logger.error('Failed to seed or sync sidebar structure', error);
       }
@@ -528,25 +530,67 @@ export class SidebarSeederService implements OnApplicationBootstrap {
         );
       }
 
-      const seq = this.sidebarItemModel.sequelize;
-      if (itemId && seq) {
-        const clients = (await seq.query(`SELECT id FROM clients;`, {
-          type: 'SELECT',
-        })) as any[];
-
-        for (const client of clients) {
-          await seq
-            .query(
-              `INSERT INTO client_item_access (client_id, item_id, "createdAt", "updatedAt")
-             VALUES (:clientId, :itemId, NOW(), NOW())
-             ON CONFLICT (client_id, item_id) DO NOTHING;`,
-              { replacements: { clientId: client.id, itemId } },
-            )
-            .catch(() => {});
-        }
-      }
+      await this.grantClientsSidebarAccess([], [itemId]);
     } catch (err) {
       this.logger.error('Failed to sync HR Policies sidebar item', err);
+    }
+  }
+
+  /**
+   * Grants all existing clients access to the given sidebar folders and items
+   * using the actual `created_at` column and `WHERE NOT EXISTS` idempotency.
+   */
+  private async grantClientsSidebarAccess(
+    folderIds: Array<number | null | undefined>,
+    itemIds: Array<number | null | undefined>,
+  ) {
+    const seq = this.sidebarItemModel.sequelize;
+    const validFolderIds = folderIds.filter(Boolean) as number[];
+    const validItemIds = itemIds.filter(Boolean) as number[];
+    if (!seq || (validFolderIds.length === 0 && validItemIds.length === 0)) {
+      return;
+    }
+
+    const clients = (await seq.query(`SELECT id FROM clients;`, {
+      type: 'SELECT',
+    })) as Array<{ id: number }>;
+
+    for (const client of clients) {
+      for (const folderId of validFolderIds) {
+        await seq
+          .query(
+            `INSERT INTO client_folder_access (client_id, folder_id, created_at)
+             SELECT :clientId, :folderId, NOW()
+             WHERE NOT EXISTS (
+               SELECT 1 FROM client_folder_access
+               WHERE client_id = :clientId AND folder_id = :folderId
+             );`,
+            { replacements: { clientId: client.id, folderId } },
+          )
+          .catch((err) => {
+            this.logger.warn(
+              `Failed to grant client_folder_access (client=${client.id}, folder=${folderId}): ${err?.message}`,
+            );
+          });
+      }
+
+      for (const itemId of validItemIds) {
+        await seq
+          .query(
+            `INSERT INTO client_item_access (client_id, item_id, created_at)
+             SELECT :clientId, :itemId, NOW()
+             WHERE NOT EXISTS (
+               SELECT 1 FROM client_item_access
+               WHERE client_id = :clientId AND item_id = :itemId
+             );`,
+            { replacements: { clientId: client.id, itemId } },
+          )
+          .catch((err) => {
+            this.logger.warn(
+              `Failed to grant client_item_access (client=${client.id}, item=${itemId}): ${err?.message}`,
+            );
+          });
+      }
     }
   }
 
@@ -619,34 +663,7 @@ export class SidebarSeederService implements OnApplicationBootstrap {
         );
       }
 
-      const seq = this.sidebarItemModel.sequelize;
-      if (itemId && seq) {
-        const clients = (await seq.query(`SELECT id FROM clients;`, {
-          type: 'SELECT',
-        })) as any[];
-
-        for (const client of clients) {
-          await seq
-            .query(
-              `INSERT INTO client_item_access (client_id, item_id, "createdAt", "updatedAt")
-             VALUES (:clientId, :itemId, NOW(), NOW())
-             ON CONFLICT (client_id, item_id) DO NOTHING;`,
-              { replacements: { clientId: client.id, itemId } },
-            )
-            .catch(() => {});
-
-          await seq
-            .query(
-              `INSERT INTO client_folder_access (client_id, folder_id, "createdAt", "updatedAt")
-             VALUES (:clientId, :folderId, NOW(), NOW())
-             ON CONFLICT (client_id, folder_id) DO NOTHING;`,
-              {
-                replacements: { clientId: client.id, folderId: salesFolder.id },
-              },
-            )
-            .catch(() => {});
-        }
-      }
+      await this.grantClientsSidebarAccess([salesFolder.id], [itemId]);
     } catch (err) {
       this.logger.error('Failed to sync Shipments sidebar item', err);
     }
@@ -677,34 +694,7 @@ export class SidebarSeederService implements OnApplicationBootstrap {
           itemId = item.id;
         }
 
-        const seq = this.sidebarItemModel.sequelize;
-        if (itemId && seq) {
-          const clients = (await seq.query(`SELECT id FROM clients;`, {
-            type: 'SELECT',
-          })) as any[];
-
-          for (const client of clients) {
-            try {
-              const existing = (await seq.query(
-                `SELECT id FROM client_item_access WHERE client_id = :clientId AND item_id = :itemId LIMIT 1;`,
-                {
-                  replacements: { clientId: client.id, itemId },
-                  type: 'SELECT',
-                },
-              )) as any[];
-
-              if (existing.length === 0) {
-                await seq.query(
-                  `INSERT INTO client_item_access (client_id, item_id, "created_at")
-                   VALUES (:clientId, :itemId, NOW());`,
-                  { replacements: { clientId: client.id, itemId } },
-                );
-              }
-            } catch (e) {
-              // Ignore
-            }
-          }
-        }
+        await this.grantClientsSidebarAccess([], [itemId]);
       }
     } catch (err) {
       this.logger.error('Failed to sync Sales Contracts sidebar item', err);
@@ -842,55 +832,7 @@ export class SidebarSeederService implements OnApplicationBootstrap {
         }
       }
 
-      const seq = this.sidebarItemModel.sequelize;
-      if (itemId && seq) {
-        const clients = (await seq.query(`SELECT id FROM clients;`, {
-          type: 'SELECT',
-        })) as any[];
-
-        for (const client of clients) {
-          try {
-            const existing = (await seq.query(
-              `SELECT id FROM client_item_access WHERE client_id = :clientId AND item_id = :itemId LIMIT 1;`,
-              { replacements: { clientId: client.id, itemId }, type: 'SELECT' },
-            )) as any[];
-
-            if (existing.length === 0) {
-              await seq.query(
-                `INSERT INTO client_item_access (client_id, item_id, "createdAt", "updatedAt")
-                 VALUES (:clientId, :itemId, NOW(), NOW());`,
-                { replacements: { clientId: client.id, itemId } },
-              );
-            }
-
-            // Also ensure client has access to Enquiries folder
-            const existingFolder = (await seq.query(
-              `SELECT id FROM client_folder_access WHERE client_id = :clientId AND folder_id = :folderId LIMIT 1;`,
-              {
-                replacements: {
-                  clientId: client.id,
-                  folderId: enquiriesFolder.id,
-                },
-                type: 'SELECT',
-              },
-            )) as any[];
-            if (existingFolder.length === 0) {
-              await seq.query(
-                `INSERT INTO client_folder_access (client_id, folder_id, "createdAt", "updatedAt")
-                 VALUES (:clientId, :folderId, NOW(), NOW());`,
-                {
-                  replacements: {
-                    clientId: client.id,
-                    folderId: enquiriesFolder.id,
-                  },
-                },
-              );
-            }
-          } catch (e) {
-            // Ignore
-          }
-        }
-      }
+      await this.grantClientsSidebarAccess([enquiriesFolder.id], [itemId]);
     } catch (err) {
       this.logger.error('Failed to sync Confirmed Orders sidebar item', err);
     }
@@ -960,34 +902,7 @@ export class SidebarSeederService implements OnApplicationBootstrap {
         }
       }
 
-      const seq = this.sidebarItemModel.sequelize;
-      if (finalItemId && seq && folderId) {
-        const clients = (await seq.query(`SELECT id FROM clients;`, {
-          type: 'SELECT',
-        })) as any[];
-
-        for (const client of clients) {
-          await seq
-            .query(
-              `INSERT INTO client_item_access (client_id, item_id, created_at)
-               VALUES (:clientId, :itemId, NOW())
-               ON CONFLICT (client_id, item_id) DO NOTHING;`,
-              { replacements: { clientId: client.id, itemId: finalItemId } },
-            )
-            .catch(() => {});
-
-          await seq
-            .query(
-              `INSERT INTO client_folder_access (client_id, folder_id, created_at)
-               VALUES (:clientId, :folderId, NOW())
-               ON CONFLICT (client_id, folder_id) DO NOTHING;`,
-              {
-                replacements: { clientId: client.id, folderId },
-              },
-            )
-            .catch(() => {});
-        }
-      }
+      await this.grantClientsSidebarAccess([folderId], [finalItemId]);
     } catch (err) {
       this.logger.error('Failed to sync Reports sidebar item', err);
     }
@@ -1206,36 +1121,10 @@ export class SidebarSeederService implements OnApplicationBootstrap {
         );
       }
 
-      const seq = this.sidebarItemModel.sequelize;
-      if (seq) {
-        const clients = (await seq.query(`SELECT id FROM clients;`, {
-          type: 'SELECT',
-        })) as any[];
-
-        for (const itemId of [piItemId, stuffingItemId, invoiceItemId, packingListItemId].filter(Boolean)) {
-          for (const client of clients) {
-            await seq
-              .query(
-                `INSERT INTO client_item_access (client_id, item_id, "createdAt", "updatedAt")
-                 VALUES (:clientId, :itemId, NOW(), NOW())
-                 ON CONFLICT (client_id, item_id) DO NOTHING;`,
-                { replacements: { clientId: client.id, itemId } },
-              )
-              .catch(() => {});
-
-            await seq
-              .query(
-                `INSERT INTO client_folder_access (client_id, folder_id, "createdAt", "updatedAt")
-                 VALUES (:clientId, :folderId, NOW(), NOW())
-                 ON CONFLICT (client_id, folder_id) DO NOTHING;`,
-                {
-                  replacements: { clientId: client.id, folderId: docsFolder.id },
-                },
-              )
-              .catch(() => {});
-          }
-        }
-      }
+      await this.grantClientsSidebarAccess(
+        [docsFolder.id],
+        [piItemId, stuffingItemId, invoiceItemId, packingListItemId],
+      );
     } catch (err) {
       this.logger.error('Failed to sync Documents sidebar item', err);
     }
@@ -1285,46 +1174,13 @@ export class SidebarSeederService implements OnApplicationBootstrap {
         }
       }
 
-      const seq = this.sidebarItemModel.sequelize;
       const refreshedItem = await this.sidebarItemModel.findOne({
         where: { route: '/accounts/bank-management' },
       });
-      if (seq && refreshedItem) {
-        const clients = (await seq.query(`SELECT id FROM clients;`, {
-          type: 'SELECT',
-        })) as any[];
-
-        for (const client of clients) {
-          await seq
-            .query(
-              `INSERT INTO client_folder_access (client_id, folder_id, created_at)
-               SELECT :clientId, :folderId, NOW()
-               WHERE NOT EXISTS (
-                 SELECT 1 FROM client_folder_access
-                 WHERE client_id = :clientId AND folder_id = :folderId
-               );`,
-              {
-                replacements: {
-                  clientId: client.id,
-                  folderId: accountsFolder.id,
-                },
-              },
-            )
-            .catch(() => {});
-
-          await seq
-            .query(
-              `INSERT INTO client_item_access (client_id, item_id, created_at)
-               SELECT :clientId, :itemId, NOW()
-               WHERE NOT EXISTS (
-                 SELECT 1 FROM client_item_access
-                 WHERE client_id = :clientId AND item_id = :itemId
-               );`,
-              { replacements: { clientId: client.id, itemId: refreshedItem.id } },
-            )
-            .catch(() => {});
-        }
-      }
+      await this.grantClientsSidebarAccess(
+        [accountsFolder.id],
+        [refreshedItem?.id],
+      );
     } catch (err) {
       this.logger.error('Failed to sync Accounts sidebar items', err);
     }

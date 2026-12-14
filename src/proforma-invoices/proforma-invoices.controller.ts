@@ -31,13 +31,27 @@ export class ProformaInvoicesController {
   }
 
   @Get()
-  @RequireAnyPermission('export_invoice:view')
+  @RequireAnyPermission(
+    'export_invoice:view',
+    'sales-contract:view',
+    'sales-contract:read',
+    'sales-contract:create',
+    'sales-contract:update',
+    'sales-contract:delete',
+  )
   async findAll(@Query() query: QueryProformaInvoiceDto, @Req() req: any) {
     return this.service.findAll(query, this.resolveUserContext(req));
   }
 
   @Get(':id')
-  @RequireAnyPermission('export_invoice:view')
+  @RequireAnyPermission(
+    'export_invoice:view',
+    'sales-contract:view',
+    'sales-contract:read',
+    'sales-contract:create',
+    'sales-contract:update',
+    'sales-contract:delete',
+  )
   async findOne(@Param('id', ParseIntPipe) id: number, @Req() req: any) {
     return this.service.findOne(id, this.resolveUserContext(req));
   }
