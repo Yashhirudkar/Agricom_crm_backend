@@ -58,11 +58,15 @@ export function parseMultiExecutionShipmentIds(
 export function getMultiExecutionTransportCategory(
   salesContract?: {
     originTransportMode?: string | null;
+    destinationTransportMode?: string | null;
     transportMode?: string | null;
   } | null,
 ): MultiExecutionModeCategory | null {
   const rawMode = String(
-    salesContract?.originTransportMode ?? salesContract?.transportMode ?? '',
+    salesContract?.originTransportMode ||
+      salesContract?.destinationTransportMode ||
+      salesContract?.transportMode ||
+      '',
   )
     .trim()
     .toLowerCase();

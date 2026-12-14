@@ -110,53 +110,93 @@ export class QuotationService {
     private readonly quotationNumberService: QuotationNumberService,
   ) {}
   private async validateForeignKeys(companyId: number, dto: any) {
-    if (dto.buyerId) {
-      const buyer = await Partner.findOne({
-        where: { id: dto.buyerId, companyId },
-      });
-      if (!buyer)
-        throw new BadRequestException(
-          'Buyer not found or does not belong to company',
-        );
+    const partnerIds = [
+      ...new Set([dto.buyerId, dto.importerId].filter(Boolean) as number[]),
+    ];
+    const productIds: number[] = Array.from(
+      new Set(
+        (dto.items || [])
+          .map((i: any) => Number(i.productId))
+          .filter((id) => Number.isSafeInteger(id) && id > 0),
+      ),
+    );
+    const packagingIds: number[] = Array.from(
+      new Set(
+        (dto.items || [])
+          .map((i: any) => Number(i.packagingId))
+          .filter((id) => Number.isSafeInteger(id) && id > 0),
+      ),
+    );
+    const packingTypeIds: number[] = Array.from(
+      new Set(
+        (dto.items || [])
+          .map((i: any) => Number(i.packingTypeId))
+          .filter((id) => Number.isSafeInteger(id) && id > 0),
+      ),
+    );
+
+    const [partners, products, bagTypes, packingTypes] = await Promise.all([
+      partnerIds.length > 0
+        ? Partner.findAll({
+            where: { id: { [Op.in]: partnerIds }, companyId },
+            attributes: ['id'],
+            raw: true,
+          })
+        : Promise.resolve([]),
+      productIds.length > 0
+        ? Product.findAll({
+            where: { id: { [Op.in]: productIds }, companyId },
+            attributes: ['id'],
+            raw: true,
+          })
+        : Promise.resolve([]),
+      packagingIds.length > 0
+        ? BagType.findAll({
+            where: { id: { [Op.in]: packagingIds }, companyId },
+            attributes: ['id'],
+            raw: true,
+          })
+        : Promise.resolve([]),
+      packingTypeIds.length > 0
+        ? PackingType.findAll({
+            where: { id: { [Op.in]: packingTypeIds }, companyId },
+            attributes: ['id'],
+            raw: true,
+          })
+        : Promise.resolve([]),
+    ]);
+
+    const partnerSet = new Set(partners.map((p) => p.id));
+    if (dto.buyerId && !partnerSet.has(dto.buyerId)) {
+      throw new BadRequestException(
+        'Buyer not found or does not belong to company',
+      );
     }
-    if (dto.importerId) {
-      const importer = await Partner.findOne({
-        where: { id: dto.importerId, companyId },
-      });
-      if (!importer)
-        throw new BadRequestException(
-          'Importer not found or does not belong to company',
-        );
+    if (dto.importerId && !partnerSet.has(dto.importerId)) {
+      throw new BadRequestException(
+        'Importer not found or does not belong to company',
+      );
     }
-    if (dto.items && dto.items.length > 0) {
-      for (const item of dto.items) {
-        if (item.productId) {
-          const prod = await Product.findOne({
-            where: { id: item.productId, companyId },
-          });
-          if (!prod)
-            throw new BadRequestException(
-              'Product not found or does not belong to company',
-            );
-        }
-        if (item.packagingId) {
-          const bagType = await BagType.findOne({
-            where: { id: item.packagingId, companyId },
-          });
-          if (!bagType)
-            throw new BadRequestException(
-              'Packaging/Bag Type not found or does not belong to company',
-            );
-        }
-        if (item.packingTypeId) {
-          const pack = await PackingType.findOne({
-            where: { id: item.packingTypeId, companyId },
-          });
-          if (!pack)
-            throw new BadRequestException(
-              'Packing Type not found or does not belong to company',
-            );
-        }
+
+    const prodSet = new Set(products.map((p) => p.id));
+    const bagSet = new Set(bagTypes.map((b) => b.id));
+    const packSet = new Set(packingTypes.map((p) => p.id));
+
+    for (const item of dto.items || []) {
+      if (item.productId && !prodSet.has(item.productId)) {
+        throw new BadRequestException(
+          'Product not found or does not belong to company',
+        );
+      }
+      if (item.packagingId && !bagSet.has(item.packagingId)) {
+        throw new BadRequestException(
+          'Packaging/Bag Type not found or does not belong to company',
+        );
+      }
+      if (item.packingTypeId && !packSet.has(item.packingTypeId)) {
+        throw new BadRequestException(
+          'Packing Type not found or does not belong to company',
+        );
       }
     }
   }
@@ -168,62 +208,64 @@ export class QuotationService {
     userId: number,
     companyId?: number,
   ): Promise<Quotation> {
-    if (companyId) {
-      await this.validateForeignKeys(companyId, dto);
-    }
     if (dto.enquiryId && !companyId) {
       throw new BadRequestException(
         'A company context is required to link a quotation to an enquiry',
       );
     }
-    const linkedEnquiry = dto.enquiryId
-      ? await Enquiry.findOne({
-          where: {
-            id: dto.enquiryId,
-            ...(companyId ? { companyId } : {}),
-          },
-          attributes: ['id', 'businessTransactionId'],
-        })
-      : null;
+
+    const [, linkedEnquiry] = await Promise.all([
+      companyId ? this.validateForeignKeys(companyId, dto) : Promise.resolve(),
+      dto.enquiryId
+        ? Enquiry.findOne({
+            where: {
+              id: dto.enquiryId,
+              ...(companyId ? { companyId } : {}),
+            },
+            attributes: ['id', 'businessTransactionId'],
+          })
+        : Promise.resolve(null),
+    ]);
+
     if (dto.enquiryId && !linkedEnquiry) {
       throw new NotFoundException(
         'Enquiry not found or does not belong to company',
       );
     }
-    return this.sequelize.transaction(
-      { isolationLevel: Transaction.ISOLATION_LEVELS.SERIALIZABLE },
-      async (tx) => {
-        // 1. Generate atomic, concurrency-safe quotation number
-        const period = QuotationNumberService.currentPeriod();
-        const quotationNumber = await this.quotationNumberService.nextNumber(
-          period,
-          tx,
-        );
 
-        // 2. Create quotation header
-        const quotation = await this.quotationModel.create(
-          {
-            quotationNumber,
-            status: 'Generated',
-            buyerId: dto.buyerId,
-            importerId: dto.importerId ?? null,
-            destinationCountry: dto.destinationCountry,
-            enquiryId: linkedEnquiry?.id ?? null,
-            businessTransactionId: linkedEnquiry?.businessTransactionId ?? null,
-            followUpId: dto.followUpId ?? null,
-            currencyCode: dto.currencyCode,
-            validUntil: dto.validUntil ?? null,
-            generatedBy: userId,
-            generatedAt: new Date(),
-            createdBy: userId,
-            companyId: companyId ?? null,
-          },
-          { transaction: tx },
-        );
+    const createdId = await this.sequelize.transaction(async (tx) => {
+      // 1. Generate atomic, concurrency-safe quotation number
+      const period = QuotationNumberService.currentPeriod();
+      const quotationNumber = await this.quotationNumberService.nextNumber(
+        period,
+        tx,
+      );
 
-        // 3. Create quotation item (Phase-1: exactly 1)
-        const itemDto = dto.items[0];
-        await this.itemModel.create(
+      // 2. Create quotation header
+      const quotation = await this.quotationModel.create(
+        {
+          quotationNumber,
+          status: 'Generated',
+          buyerId: dto.buyerId,
+          importerId: dto.importerId ?? null,
+          destinationCountry: dto.destinationCountry,
+          enquiryId: linkedEnquiry?.id ?? null,
+          businessTransactionId: linkedEnquiry?.businessTransactionId ?? null,
+          followUpId: dto.followUpId ?? null,
+          currencyCode: dto.currencyCode,
+          validUntil: dto.validUntil ?? null,
+          generatedBy: userId,
+          generatedAt: new Date(),
+          createdBy: userId,
+          companyId: companyId ?? null,
+        },
+        { transaction: tx },
+      );
+
+      // 3. Create quotation item (Phase-1: exactly 1)
+      const itemDto = dto.items[0];
+      await Promise.all([
+        this.itemModel.create(
           {
             quotationId: quotation.id,
             productId: itemDto.productId,
@@ -235,10 +277,8 @@ export class QuotationService {
             sortOrder: 0,
           },
           { transaction: tx },
-        );
-
-        // 4. Create follow-up timeline activity
-        await this.followUpModel.create(
+        ),
+        this.followUpModel.create(
           {
             partnerId: dto.buyerId,
             entityType: 'Quotation',
@@ -251,12 +291,14 @@ export class QuotationService {
             isActive: true,
           },
           { transaction: tx },
-        );
+        ),
+      ]);
 
-        // 5. Return fully-loaded quotation with all associations
-        return this.findOne(quotation.id, undefined, companyId);
-      },
-    );
+      return quotation.id;
+    });
+
+    // Return fully-loaded quotation post-commit
+    return this.findOne(createdId, undefined, companyId);
   }
 
   // ─── READ (LIST) ──────────────────────────────────────────────────────────
@@ -280,25 +322,25 @@ export class QuotationService {
     if (buyerId) whereClause.buyerId = buyerId;
     if (importerId) whereClause.importerId = importerId;
     if (status) whereClause.status = status;
+    const isRefSearch = Boolean(search && isBusinessReferenceSearch(search));
+    const [businessRefTxId, searchTxId] = await Promise.all([
+      businessReference
+        ? resolveBusinessTransactionId(businessReference, query.companyId)
+        : Promise.resolve(undefined),
+      isRefSearch
+        ? resolveBusinessTransactionId(search!, query.companyId)
+        : Promise.resolve(null),
+    ]);
+
     if (businessReference) {
-      whereClause.businessTransactionId =
-        (await resolveBusinessTransactionId(
-          businessReference,
-          query.companyId,
-        )) ?? -1;
+      whereClause.businessTransactionId = businessRefTxId ?? -1;
     }
     if (search) {
       const searchConditions: any[] = [
         { quotationNumber: { [Op.iLike]: `%${search}%` } },
       ];
-      if (isBusinessReferenceSearch(search)) {
-        const transactionId = await resolveBusinessTransactionId(
-          search,
-          query.companyId,
-        );
-        if (transactionId !== null) {
-          searchConditions.push({ businessTransactionId: transactionId });
-        }
+      if (isRefSearch && searchTxId !== null) {
+        searchConditions.push({ businessTransactionId: searchTxId });
       }
       whereClause[Op.or] = searchConditions;
     }
@@ -326,6 +368,7 @@ export class QuotationService {
         {
           model: QuotationItem,
           as: 'items',
+          separate: true,
           include: ITEM_INCLUDE,
         },
       ],

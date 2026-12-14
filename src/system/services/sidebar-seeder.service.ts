@@ -1010,6 +1010,58 @@ export class SidebarSeederService implements OnApplicationBootstrap {
         this.logger.log('Created Documents sidebar folder');
       }
 
+      // Sync Proforma Invoice (sort_order: 5, above Stuffing Documents)
+      const piItems = await this.sidebarItemModel.findAll({
+        where: { route: '/documents/proforma-invoices' },
+      });
+
+      let piItemId: number | null = null;
+
+      if (piItems.length > 0) {
+        for (const item of piItems) {
+          let modified = false;
+          if (item.name !== 'Proforma Invoice') {
+            item.name = 'Proforma Invoice';
+            modified = true;
+          }
+          if (item.folder_id !== docsFolder.id) {
+            item.folder_id = docsFolder.id;
+            modified = true;
+          }
+          if (item.icon_name !== 'FileSpreadsheet') {
+            item.icon_name = 'FileSpreadsheet';
+            modified = true;
+          }
+          if (item.sort_order !== 5) {
+            item.sort_order = 5;
+            modified = true;
+          }
+          if (item.permission_link !== 'export_invoice:view') {
+            item.permission_link = 'export_invoice:view';
+            modified = true;
+          }
+          if (modified) {
+            await item.save();
+            this.logger.log(`Updated sidebar item ${item.id} (/documents/proforma-invoices)`);
+          }
+          piItemId = item.id;
+        }
+      } else {
+        const newItem = await this.sidebarItemModel.create({
+          name: 'Proforma Invoice',
+          route: '/documents/proforma-invoices',
+          icon_name: 'FileSpreadsheet',
+          folder_id: docsFolder.id,
+          sort_order: 5,
+          is_active: true,
+          permission_link: 'export_invoice:view',
+        });
+        piItemId = newItem.id;
+        this.logger.log(
+          'Created /documents/proforma-invoices sidebar item with export_invoice:view permission_link',
+        );
+      }
+
       // Sync Shipment Stuffing Execution
       const stuffingItems = await this.sidebarItemModel.findAll({
         where: { route: '/documents/shipment-stuffing-execution' },
@@ -1020,8 +1072,8 @@ export class SidebarSeederService implements OnApplicationBootstrap {
       if (stuffingItems.length > 0) {
         for (const item of stuffingItems) {
           let modified = false;
-          if (item.name !== 'Shipment Stuffing Execution') {
-            item.name = 'Shipment Stuffing Execution';
+          if (item.name !== 'Stuffing Documents') {
+            item.name = 'Stuffing Documents';
             modified = true;
           }
           if (item.folder_id !== docsFolder.id) {
@@ -1044,7 +1096,7 @@ export class SidebarSeederService implements OnApplicationBootstrap {
         }
       } else {
         const newItem = await this.sidebarItemModel.create({
-          name: 'Shipment Stuffing Execution',
+          name: 'Stuffing Documents',
           route: '/documents/shipment-stuffing-execution',
           icon_name: 'FileText',
           folder_id: docsFolder.id,
@@ -1160,7 +1212,7 @@ export class SidebarSeederService implements OnApplicationBootstrap {
           type: 'SELECT',
         })) as any[];
 
-        for (const itemId of [stuffingItemId, invoiceItemId, packingListItemId].filter(Boolean)) {
+        for (const itemId of [piItemId, stuffingItemId, invoiceItemId, packingListItemId].filter(Boolean)) {
           for (const client of clients) {
             await seq
               .query(

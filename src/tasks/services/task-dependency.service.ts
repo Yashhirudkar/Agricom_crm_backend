@@ -29,7 +29,31 @@ export class TaskDependencyService {
     newDependsOnTaskId: number,
     clientId: number,
   ): Promise<boolean> {
-    // If newDependsOnTaskId already depends (directly or transitively) on taskId → cycle
+    if (this.taskModel.sequelize) {
+      const [rows]: any = await this.taskModel.sequelize.query(
+        `WITH RECURSIVE dep_chain AS (
+           SELECT "dependsOnTaskId" AS dep_id
+           FROM task_dependencies
+           WHERE "taskId" = :startId AND "clientId" = :clientId
+           UNION
+           SELECT td."dependsOnTaskId" AS dep_id
+           FROM task_dependencies td
+           INNER JOIN dep_chain dc ON td."taskId" = dc.dep_id
+           WHERE td."clientId" = :clientId
+         )
+         SELECT 1 FROM dep_chain WHERE dep_id = :targetId LIMIT 1`,
+        {
+          replacements: {
+            startId: newDependsOnTaskId,
+            targetId: taskId,
+            clientId,
+          },
+        },
+      );
+      return Array.isArray(rows) && rows.length > 0;
+    }
+
+    // Fallback for environments without sequelize raw query
     const visited = new Set<number>();
     const queue = [newDependsOnTaskId];
 

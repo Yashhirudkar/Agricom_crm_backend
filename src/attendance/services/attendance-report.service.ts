@@ -344,22 +344,23 @@ export class AttendanceReportService {
       return [];
     }
 
-    const result = [];
-    for (const employee of employees) {
-      const summaryResult = await this.summaryService.getEmployeeMonthlySummary(
-        companyId,
-        employee.id,
-        query.year,
-        query.month,
-      );
-      result.push({
+    const summaryMap = await this.summaryService.getBatchMonthlySummaries(
+      companyId,
+      employees,
+      query.year,
+      query.month,
+    );
+
+    const result = employees.map((employee) => {
+      const summaryResult = summaryMap.get(employee.id)!;
+      return {
         employeeId: employee.id,
         employeeCode: employee.employeeCode,
         employeeName: `${employee.firstName} ${employee.lastName}`,
         summary: summaryResult.summary,
         days: summaryResult.days,
-      });
-    }
+      };
+    });
 
     if (page !== undefined && limit !== undefined) {
       return {

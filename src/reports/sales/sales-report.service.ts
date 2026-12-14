@@ -139,36 +139,124 @@ export class SalesReportService {
    * falls back to the sales contract's own created_by.
    * Uses CAST to handle UUID type mismatch between enquiry_id (text) and enquiries.id (uuid).
    */
-  private getCreatorNameLiteral(): any {
-    return literal(`(
-      SELECT u.name FROM users u
-      WHERE u.id = COALESCE(
-        (SELECT e.created_by FROM enquiries e WHERE e.id::text = "SalesContract".enquiry_id::text LIMIT 1),
-        "SalesContract".created_by
-      )
-      LIMIT 1
-    )`);
+  private static readonly UUID_REGEX =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  /**
+   * Batch-resolves creator name per contract (trying enquiry.createdBy first,
+   * falling back to contract.createdBy) without correlated per-row subqueries.
+   */
+  private async resolveCreatorNames(
+    contracts: Array<{ enquiryId?: string | null; createdBy?: number | null }>,
+  ): Promise<Map<string, string>> {
+    const enquiryIds = [
+      ...new Set(
+        contracts
+          .map((c) => c.enquiryId)
+          .filter(
+            (id): id is string =>
+              typeof id === 'string' && SalesReportService.UUID_REGEX.test(id),
+          ),
+      ),
+    ];
+
+    const enquiryCreatorById = new Map<string, number>();
+    if (enquiryIds.length > 0) {
+      const enquiries = await this.enquiryModel.findAll({
+        where: { id: { [Op.in]: enquiryIds } },
+        attributes: ['id', 'createdBy'],
+        paranoid: false,
+        raw: true,
+      });
+      for (const e of enquiries) {
+        if (e.createdBy) {
+          enquiryCreatorById.set(String(e.id), Number(e.createdBy));
+        }
+      }
+    }
+
+    const userIds = new Set<number>();
+    for (const c of contracts) {
+      const resolvedId =
+        (c.enquiryId ? enquiryCreatorById.get(String(c.enquiryId)) : undefined) ??
+        (c.createdBy ? Number(c.createdBy) : undefined);
+      if (resolvedId) userIds.add(resolvedId);
+    }
+
+    const userNameById = new Map<number, string>();
+    if (userIds.size > 0) {
+      const users = await this.userModel.findAll({
+        where: { id: { [Op.in]: Array.from(userIds) } },
+        attributes: ['id', 'name'],
+        raw: true,
+      });
+      for (const u of users) {
+        userNameById.set(Number(u.id), u.name);
+      }
+    }
+
+    const creatorNameByContractKey = new Map<string, string>();
+    for (const c of contracts) {
+      const key = `${c.enquiryId || ''}:${c.createdBy || ''}`;
+      if (creatorNameByContractKey.has(key)) continue;
+      const resolvedId =
+        (c.enquiryId ? enquiryCreatorById.get(String(c.enquiryId)) : undefined) ??
+        (c.createdBy ? Number(c.createdBy) : undefined);
+      if (resolvedId && userNameById.has(resolvedId)) {
+        creatorNameByContractKey.set(key, userNameById.get(resolvedId)!);
+      }
+    }
+    return creatorNameByContractKey;
   }
 
-  private getIncludes(query: any): any[] {
+  private getIncludes(
+    query: any,
+    options?: {
+      includeBuyer?: boolean;
+      includeItemsWhenNoProduct?: boolean;
+      includeProductModel?: boolean;
+    },
+  ): any[] {
     const includes: any[] = [];
     if (query.productId) {
       includes.push({
         model: SalesContractItem,
+        attributes: ['id', 'salesContractId', 'productId', 'quantity', 'amount'],
         required: true,
         where: { productId: query.productId },
+        ...(options?.includeProductModel
+          ? { include: [{ model: Product, attributes: ['id', 'name'] }] }
+          : {}),
       });
-    } else {
+    } else if (options?.includeItemsWhenNoProduct) {
       includes.push({
         model: SalesContractItem,
+        attributes: ['id', 'salesContractId', 'productId', 'quantity', 'amount'],
+        required: false,
+        separate: true,
+        ...(options?.includeProductModel
+          ? { include: [{ model: Product, attributes: ['id', 'name'] }] }
+          : {}),
+      });
+    }
+
+    if (query.salesExecutiveId) {
+      includes.push({
+        model: Enquiry,
+        as: 'enquiry',
+        attributes: ['id', 'createdBy'],
         required: false,
       });
     }
-    includes.push({
-      model: Partner,
-      as: 'buyer',
-      required: false,
-    });
+
+    if (options?.includeBuyer) {
+      includes.push({
+        model: Partner,
+        as: 'buyer',
+        attributes: ['id', 'entityName'],
+        required: false,
+      });
+    }
     return includes;
   }
 
@@ -176,32 +264,42 @@ export class SalesReportService {
     const where = await this.buildWhereClause(query);
     const includes = this.getIncludes(query);
 
-    // If productId is provided, we need to calculate sum from items, otherwise from contract
     const contracts = await this.salesContractModel.findAll({
       where,
+      attributes: [
+        'id',
+        'enquiryId',
+        'createdBy',
+        'totalQuantity',
+        'totalAmount',
+      ],
       include: includes,
-      attributes: {
-        include: [[this.getCreatorNameLiteral(), 'creatorName']],
-      },
     });
+
+    const creatorMap = await this.resolveCreatorNames(contracts);
 
     const totalOrders = contracts.length;
     let totalQuantity = 0;
     let totalValue = 0;
     let largestOrder = 0;
-    const executives = new Set();
+    const executives = new Set<string>();
 
     contracts.forEach((c) => {
-      const creatorName = (c as any).dataValues?.creatorName || 'Unknown';
+      const creatorName =
+        creatorMap.get(`${c.enquiryId || ''}:${c.createdBy || ''}`) ||
+        'Unknown';
       executives.add(creatorName);
       let qty = 0;
       let val = 0;
       if (query.productId) {
-        qty = c.items.reduce(
+        qty = (c.items || []).reduce(
           (acc, item) => acc + Number(item.quantity || 0),
           0,
         );
-        val = c.items.reduce((acc, item) => acc + Number(item.amount || 0), 0);
+        val = (c.items || []).reduce(
+          (acc, item) => acc + Number(item.amount || 0),
+          0,
+        );
       } else {
         qty = Number(c.totalQuantity || 0);
         val = Number(c.totalAmount || 0);
@@ -231,16 +329,22 @@ export class SalesReportService {
 
     const contracts = await this.salesContractModel.findAll({
       where,
+      attributes: [
+        'id',
+        'enquiryId',
+        'createdBy',
+        'totalQuantity',
+        'totalAmount',
+      ],
       include: includes,
-      attributes: {
-        include: [[this.getCreatorNameLiteral(), 'creatorName']],
-      },
     });
 
-    // Group by creator name (resolved via raw SQL subquery)
+    const creatorMap = await this.resolveCreatorNames(contracts);
+
     const execMap = new Map();
     contracts.forEach((c) => {
-      const execName = (c as any).dataValues?.creatorName || null;
+      const execName =
+        creatorMap.get(`${c.enquiryId || ''}:${c.createdBy || ''}`) || null;
       if (!execName) return;
       const execId = execName; // use name as key since we group by name
 
@@ -263,11 +367,14 @@ export class SalesReportService {
       let qty = 0;
       let val = 0;
       if (query.productId) {
-        qty = c.items.reduce(
+        qty = (c.items || []).reduce(
           (acc, item) => acc + Number(item.quantity || 0),
           0,
         );
-        val = c.items.reduce((acc, item) => acc + Number(item.amount || 0), 0);
+        val = (c.items || []).reduce(
+          (acc, item) => acc + Number(item.amount || 0),
+          0,
+        );
       } else {
         qty = Number(c.totalQuantity || 0);
         val = Number(c.totalAmount || 0);
@@ -280,7 +387,6 @@ export class SalesReportService {
       if (val > exec.largestBid) exec.largestBid = val;
     });
 
-    // Names are already resolved from the includes above; no second query needed.
     const result = Array.from(execMap.values()).map((e) => {
       e.averageOrderSize =
         e.confirmedOrders > 0 ? e.totalQuantity / e.confirmedOrders : 0;
@@ -304,11 +410,11 @@ export class SalesReportService {
 
     const contracts = await this.salesContractModel.findAll({
       where,
+      attributes: ['id', 'contractDate', 'totalQuantity', 'totalAmount'],
       include: includes,
     });
 
     const monthMap = new Map();
-    // Initialize all months
     const months = [
       'Jan',
       'Feb',
@@ -345,11 +451,11 @@ export class SalesReportService {
         let qty = 0;
         let val = 0;
         if (query.productId) {
-          qty = c.items.reduce(
+          qty = (c.items || []).reduce(
             (acc, item) => acc + Number(item.quantity || 0),
             0,
           );
-          val = c.items.reduce(
+          val = (c.items || []).reduce(
             (acc, item) => acc + Number(item.amount || 0),
             0,
           );
@@ -368,22 +474,32 @@ export class SalesReportService {
 
   async getProducts(query: any) {
     const where = await this.buildWhereClause(query);
-    // For products, we always need items included regardless of filter, to see breakdown
     const includes: any[] = [
       {
         model: SalesContractItem,
+        attributes: ['id', 'productId', 'quantity', 'amount'],
         required: true,
         include: [{ model: Product, attributes: ['id', 'name'] }],
       },
+      ...(query.salesExecutiveId
+        ? [
+            {
+              model: Enquiry,
+              as: 'enquiry',
+              attributes: ['id', 'createdBy'],
+              required: false,
+            },
+          ]
+        : []),
     ];
 
-    // If productId is specifically filtered, we only count for that product
     if (query.productId) {
       includes[0].where = { productId: query.productId };
     }
 
     const contracts = await this.salesContractModel.findAll({
       where,
+      attributes: ['id'],
       include: includes,
     });
 
@@ -420,6 +536,7 @@ export class SalesReportService {
 
     const contracts = await this.salesContractModel.findAll({
       where,
+      attributes: ['id', 'destinationCountry', 'totalQuantity', 'totalAmount'],
       include: includes,
     });
 
@@ -442,11 +559,14 @@ export class SalesReportService {
       let qty = 0;
       let val = 0;
       if (query.productId) {
-        qty = c.items.reduce(
+        qty = (c.items || []).reduce(
           (acc, item) => acc + Number(item.quantity || 0),
           0,
         );
-        val = c.items.reduce((acc, item) => acc + Number(item.amount || 0), 0);
+        val = (c.items || []).reduce(
+          (acc, item) => acc + Number(item.amount || 0),
+          0,
+        );
       } else {
         qty = Number(c.totalQuantity || 0);
         val = Number(c.totalAmount || 0);
@@ -464,10 +584,17 @@ export class SalesReportService {
 
   async getCustomers(query: any) {
     const where = await this.buildWhereClause(query);
-    const includes = this.getIncludes(query);
+    const includes = this.getIncludes(query, { includeBuyer: true });
 
     const contracts = await this.salesContractModel.findAll({
       where,
+      attributes: [
+        'id',
+        'buyerId',
+        'contractDate',
+        'totalQuantity',
+        'totalAmount',
+      ],
       include: includes,
     });
 
@@ -493,11 +620,14 @@ export class SalesReportService {
       let qty = 0;
       let val = 0;
       if (query.productId) {
-        qty = c.items.reduce(
+        qty = (c.items || []).reduce(
           (acc, item) => acc + Number(item.quantity || 0),
           0,
         );
-        val = c.items.reduce((acc, item) => acc + Number(item.amount || 0), 0);
+        val = (c.items || []).reduce(
+          (acc, item) => acc + Number(item.amount || 0),
+          0,
+        );
       } else {
         qty = Number(c.totalQuantity || 0);
         val = Number(c.totalAmount || 0);
@@ -531,12 +661,31 @@ export class SalesReportService {
         required: false,
         attributes: ['id', 'entityName'],
       },
-      {
-        model: SalesContractItem,
-        required: query.productId ? true : false,
-        where: query.productId ? { productId: query.productId } : undefined,
-        include: [{ model: Product, attributes: ['id', 'name'] }],
-      },
+      query.productId
+        ? {
+            model: SalesContractItem,
+            attributes: ['id', 'salesContractId', 'productId', 'quantity', 'amount'],
+            required: true,
+            where: { productId: query.productId },
+            include: [{ model: Product, attributes: ['id', 'name'] }],
+          }
+        : {
+            model: SalesContractItem,
+            attributes: ['id', 'salesContractId', 'productId', 'quantity', 'amount'],
+            required: false,
+            separate: true,
+            include: [{ model: Product, attributes: ['id', 'name'] }],
+          },
+      ...(query.salesExecutiveId
+        ? [
+            {
+              model: Enquiry,
+              as: 'enquiry',
+              attributes: ['id', 'createdBy'],
+              required: false,
+            },
+          ]
+        : []),
     ];
 
     const limit = query.limit ? parseInt(query.limit) : 50;
@@ -544,15 +693,26 @@ export class SalesReportService {
 
     const { rows, count } = await this.salesContractModel.findAndCountAll({
       where,
+      attributes: [
+        'id',
+        'contractNumber',
+        'contractDate',
+        'destinationCountry',
+        'currencyCode',
+        'totalQuantity',
+        'totalAmount',
+        'status',
+        'enquiryId',
+        'createdBy',
+      ],
       include: includes,
-      attributes: {
-        include: [[this.getCreatorNameLiteral(), 'creatorName']],
-      },
       order: [['contractDate', 'DESC']],
       limit,
       offset,
       distinct: true,
     });
+
+    const creatorMap = await this.resolveCreatorNames(rows);
 
     const data = rows.map((r) => {
       const j = r.toJSON();
@@ -560,11 +720,14 @@ export class SalesReportService {
       let val = 0;
       let products = '';
       if (query.productId) {
-        qty = j.items.reduce(
+        qty = (j.items || []).reduce(
           (acc, item) => acc + Number(item.quantity || 0),
           0,
         );
-        val = j.items.reduce((acc, item) => acc + Number(item.amount || 0), 0);
+        val = (j.items || []).reduce(
+          (acc, item) => acc + Number(item.amount || 0),
+          0,
+        );
       } else {
         qty = Number(j.totalQuantity || 0);
         val = Number(j.totalAmount || 0);
@@ -576,10 +739,8 @@ export class SalesReportService {
         ].join(', ');
       }
 
-      // Creator name resolved via raw SQL subquery (handles UUID type mismatch)
       const salesExecutive =
-        (r as any).dataValues?.creatorName ||
-        (j as any).creatorName ||
+        creatorMap.get(`${j.enquiryId || ''}:${j.createdBy || ''}`) ||
         'Unknown';
 
       return {
@@ -656,6 +817,20 @@ export class SalesReportService {
 
     const enquiries = await this.enquiryModel.findAll({
       where,
+      attributes: [
+        'id',
+        'enquiryNo',
+        'enquiryDate',
+        'partnerId',
+        'createdBy',
+        'productId',
+        'destinationCountry',
+        'quantity',
+        'buyingInterest',
+        'bidCurrency',
+        'status',
+        'businessTransactionId',
+      ],
       paranoid: false,
       include: [
         {

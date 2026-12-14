@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectModel } from '@nestjs/sequelize';
-import { Op, Transaction } from 'sequelize';
+import { Op, Transaction, fn, col } from 'sequelize';
 import { ConversationMember } from '../models/conversation-member.model';
 import { Conversation } from '../models/conversation.model';
 
@@ -95,32 +95,27 @@ export class UnreadService {
     totalUnreadThreads: number;
     total: number;
   }> {
-    const memberships = await this.memberRepository.findAll({
+    const [agg]: any = await this.memberRepository.findAll({
       where: { userId },
       include: [
         {
           model: Conversation,
           as: 'conversation',
           where: { companyId, isArchived: false },
-          attributes: ['id'],
+          attributes: [],
         },
       ],
       attributes: [
-        'unreadMessagesCount',
-        'unreadMentionsCount',
-        'unreadThreadsCount',
+        [fn('COALESCE', fn('SUM', col('unreadMessagesCount')), 0), 'totalUnreadMessages'],
+        [fn('COALESCE', fn('SUM', col('unreadMentionsCount')), 0), 'totalUnreadMentions'],
+        [fn('COALESCE', fn('SUM', col('unreadThreadsCount')), 0), 'totalUnreadThreads'],
       ],
+      raw: true,
     });
 
-    let totalUnreadMessages = 0;
-    let totalUnreadMentions = 0;
-    let totalUnreadThreads = 0;
-
-    for (const m of memberships) {
-      totalUnreadMessages += m.unreadMessagesCount || 0;
-      totalUnreadMentions += m.unreadMentionsCount || 0;
-      totalUnreadThreads += m.unreadThreadsCount || 0;
-    }
+    const totalUnreadMessages = Number(agg?.totalUnreadMessages || 0);
+    const totalUnreadMentions = Number(agg?.totalUnreadMentions || 0);
+    const totalUnreadThreads = Number(agg?.totalUnreadThreads || 0);
 
     return {
       totalUnreadMessages,

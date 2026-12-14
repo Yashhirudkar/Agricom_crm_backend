@@ -746,25 +746,22 @@ describe('ExportInvoicesService - Single vs Combined Group Invoice', () => {
       ]);
       expect(mockInvoiceNumberService.consumeNextNumber).not.toHaveBeenCalled();
 
-      // Even when linked invoice is Cancelled, stuffing remains permanently locked
+      // When linked invoice is Cancelled, regeneration is allowed again
       mockInvoiceModel.findByPk.mockResolvedValue({
         id: 888,
         invoiceNumber: 'EXP-099-00125',
         status: 'Cancelled',
       });
-      await expect(
-        service.create(
-          {
-            salesContractId: 50,
-            shipmentId: 21,
-            goodsItems: [],
-          } as any,
-          { id: 1, companyId: 1 },
-        ),
-      ).rejects.toThrow(
-        'This stuffing execution has already been linked to Export Invoice EXP-099-00125.',
+      const regenerated = await service.create(
+        {
+          salesContractId: 50,
+          shipmentId: 21,
+          goodsItems: [],
+        } as any,
+        { id: 1, companyId: 1 },
       );
-      expect(mockInvoiceNumberService.consumeNextNumber).not.toHaveBeenCalled();
+      expect(regenerated).toBeDefined();
+      expect(mockInvoiceNumberService.consumeNextNumber).toHaveBeenCalledTimes(1);
     });
 
     it('hydrates mapped shipments across findOne and update using ExportInvoiceStuffingGroup instead of only primary shipment_id', async () => {

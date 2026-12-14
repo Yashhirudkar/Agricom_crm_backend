@@ -117,11 +117,26 @@ export class TaskChecklistService {
 
   async reorder(taskId: number, clientId: number, dto: ReorderChecklistDto) {
     await this.assertTask(taskId, clientId);
+    const orderedIds = dto.orderedIds || [];
+    if (orderedIds.length === 0) {
+      return this.repo.findAllByTask(taskId, clientId);
+    }
     const transaction = await this.sequelize.transaction();
     try {
-      for (let i = 0; i < dto.orderedIds.length; i++) {
-        const id = dto.orderedIds[i];
-        await this.repo.update(id, clientId, { orderIndex: i }, transaction);
+      const pairs = orderedIds
+        .map((id, idx) => ({ id: Math.trunc(Number(id)), idx }))
+        .filter((p) => Number.isSafeInteger(p.id) && p.id > 0);
+      if (pairs.length > 0) {
+        const valuesClause = pairs.map((p) => `(${p.id}, ${p.idx})`).join(', ');
+        await this.sequelize.query(
+          `UPDATE task_checklists AS tc
+           SET "orderIndex" = v.ord, "updatedAt" = NOW()
+           FROM (VALUES ${valuesClause}) AS v(id, ord)
+           WHERE tc.id = v.id
+             AND tc."taskId" = :taskId
+             AND tc."clientId" = :clientId`,
+          { replacements: { taskId, clientId }, transaction },
+        );
       }
       await transaction.commit();
       return this.repo.findAllByTask(taskId, clientId);

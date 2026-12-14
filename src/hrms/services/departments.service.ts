@@ -271,8 +271,8 @@ export class DepartmentsService {
       offset: Number(offset),
       order: [[sortBy, sortOrder]],
       include: [
-        { model: Designation, attributes: ['id'] },
-        { model: Employee, as: 'employees', attributes: ['id'] },
+        { model: Designation, separate: true, attributes: ['id', 'departmentId'] },
+        { model: Employee, as: 'employees', separate: true, attributes: ['id', 'departmentId'] },
       ],
     });
 

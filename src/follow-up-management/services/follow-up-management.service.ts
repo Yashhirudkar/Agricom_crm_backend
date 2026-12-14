@@ -2,7 +2,7 @@
 /* eslint-disable @typescript-eslint/no-unsafe-member-access */
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/sequelize';
-import { Op } from 'sequelize';
+import { Op, QueryTypes } from 'sequelize';
 import { Sequelize } from 'sequelize-typescript';
 import { PartnerFollowUp } from '../../masters/partner/partner-followup.model';
 import { Partner } from '../../masters/partner/partner.model';
@@ -71,80 +71,51 @@ export class FollowUpManagementService {
       this.getDateBoundaries();
 
     const hasViewAll = this.hasViewAll(userType, userPermissions);
-    const baseWhere = this.applyOwnershipScope(
+    const ownerClause = hasViewAll ? '' : 'AND created_by = :userId';
+
+    const rows = await this.sequelize.query<{
+      todayCount: string | number;
+      tomorrowCount: string | number;
+      overdueCount: string | number;
+      upcomingCount: string | number;
+      completedToday: string | number;
+      pendingTotal: string | number;
+    }>(
+      `
+      SELECT
+        COUNT(*) FILTER (WHERE status = 'Pending' AND next_followup_date BETWEEN :startOfToday AND :endOfToday) AS "todayCount",
+        COUNT(*) FILTER (WHERE status = 'Pending' AND next_followup_date BETWEEN :startOfTomorrow AND :endOfTomorrow) AS "tomorrowCount",
+        COUNT(*) FILTER (WHERE status = 'Pending' AND next_followup_date < :startOfToday) AS "overdueCount",
+        COUNT(*) FILTER (WHERE status = 'Pending' AND next_followup_date > :endOfToday) AS "upcomingCount",
+        COUNT(*) FILTER (WHERE status IN (:completedStatuses) AND updated_at BETWEEN :startOfToday AND :endOfToday) AS "completedToday",
+        COUNT(*) FILTER (WHERE status = 'Pending') AS "pendingTotal"
+      FROM partner_followups
+      WHERE workspace_id = :companyId
+        AND is_active = true
+        ${ownerClause}
+      `,
       {
-        workspaceId: companyId,
-        isActive: true,
+        replacements: {
+          companyId,
+          userId,
+          startOfToday,
+          endOfToday,
+          startOfTomorrow,
+          endOfTomorrow,
+          completedStatuses: COMPLETED_STATUSES,
+        },
+        type: QueryTypes.SELECT,
       },
-      userId,
-      hasViewAll,
     );
 
-    // Query stats in a single pass of optimized parallel database queries using counts
-    const [
-      todayCount,
-      tomorrowCount,
-      overdueCount,
-      upcomingCount,
-      completedToday,
-      pendingTotal,
-    ] = await Promise.all([
-      // 1. Today Pending
-      this.partnerFollowUpModel.count({
-        where: {
-          ...baseWhere,
-          status: 'Pending',
-          nextFollowupDate: { [Op.between]: [startOfToday, endOfToday] },
-        },
-      }),
-      // 2. Tomorrow Pending
-      this.partnerFollowUpModel.count({
-        where: {
-          ...baseWhere,
-          status: 'Pending',
-          nextFollowupDate: { [Op.between]: [startOfTomorrow, endOfTomorrow] },
-        },
-      }),
-      // 3. Overdue Pending (due before today)
-      this.partnerFollowUpModel.count({
-        where: {
-          ...baseWhere,
-          status: 'Pending',
-          nextFollowupDate: { [Op.lt]: startOfToday },
-        },
-      }),
-      // 4. Upcoming Pending (due after today)
-      this.partnerFollowUpModel.count({
-        where: {
-          ...baseWhere,
-          status: 'Pending',
-          nextFollowupDate: { [Op.gt]: endOfToday },
-        },
-      }),
-      // 5. Completed Today (any completed status updated today)
-      this.partnerFollowUpModel.count({
-        where: {
-          ...baseWhere,
-          status: { [Op.in]: COMPLETED_STATUSES },
-          updatedAt: { [Op.between]: [startOfToday, endOfToday] },
-        },
-      }),
-      // 6. Total Pending
-      this.partnerFollowUpModel.count({
-        where: {
-          ...baseWhere,
-          status: 'Pending',
-        },
-      }),
-    ]);
-
+    const row = rows[0];
     return {
-      todayCount,
-      tomorrowCount,
-      overdueCount,
-      upcomingCount,
-      completedToday,
-      pendingTotal,
+      todayCount: Number(row?.todayCount || 0),
+      tomorrowCount: Number(row?.tomorrowCount || 0),
+      overdueCount: Number(row?.overdueCount || 0),
+      upcomingCount: Number(row?.upcomingCount || 0),
+      completedToday: Number(row?.completedToday || 0),
+      pendingTotal: Number(row?.pendingTotal || 0),
     };
   }
 
@@ -242,7 +213,7 @@ export class FollowUpManagementService {
       ];
     }
 
-    // Query database with pagination and optimized joins (eager load Partner and User/Creator)
+    // Query database with pagination (omit M2M Role join here to avoid row multiplication, batch-load roles below)
     const { rows, count } = await this.partnerFollowUpModel.findAndCountAll({
       where: whereClause,
       limit: finalLimit,
@@ -262,18 +233,43 @@ export class FollowUpManagementService {
           as: 'creator',
           attributes: ['id', 'name', 'avatarUrl'],
           required: false,
-          include: [
-            {
-              model: Role,
-              attributes: ['name'],
-              through: { attributes: [] },
-              required: false,
-            },
-          ],
         },
       ],
-      distinct: true,
     });
+
+    const creatorIds = [
+      ...new Set(
+        rows
+          .map((row) => row.creator?.id)
+          .filter((id): id is number => Boolean(id)),
+      ),
+    ];
+    if (creatorIds.length > 0) {
+      const usersWithRoles = await User.findAll({
+        where: { id: { [Op.in]: creatorIds } },
+        attributes: ['id'],
+        include: [
+          {
+            model: Role,
+            attributes: ['name'],
+            through: { attributes: [] },
+            required: false,
+          },
+        ],
+      });
+      const rolesByUserId = new Map(
+        usersWithRoles.map((u) => [u.id, u.roles || []]),
+      );
+      for (const row of rows) {
+        if (row.creator) {
+          (row.creator as any).roles = rolesByUserId.get(row.creator.id) || [];
+          (row.creator as any).setDataValue?.(
+            'roles',
+            rolesByUserId.get(row.creator.id) || [],
+          );
+        }
+      }
+    }
 
     const transformedRows = rows.map((row) => transformFollowUpCreator(row));
     return buildPaginatedResponse(
@@ -474,22 +470,22 @@ export class FollowUpManagementService {
     }
     await followUp.save();
 
-    // Sync enquiry status if relevant
+    // Sync enquiry status and delete stale notification concurrently
     const enquiryId =
       (followUp as any).enquiryId ||
       (followUp.entityType === 'enquiry' ? followUp.entityId : null);
-    if (enquiryId) {
-      await this.businessTransactionService.syncEnquiryStatus(
-        String(enquiryId),
-        'Pending',
-        userId,
-      );
-    }
-
-    // Delete any existing notification for this follow-up so it gets recreated with fresh details
-    await this.followUpNotificationService.deleteNotificationForFollowUp(
-      followUp.id,
-    );
+    await Promise.all([
+      enquiryId
+        ? this.businessTransactionService.syncEnquiryStatus(
+            String(enquiryId),
+            'Pending',
+            userId,
+          )
+        : Promise.resolve(),
+      this.followUpNotificationService.deleteNotificationForFollowUp(
+        followUp.id,
+      ),
+    ]);
 
     // Trigger reminder check to send notification immediately if scheduled for today
     const reminderOwner = followUp.createdBy ?? userId;
@@ -533,6 +529,13 @@ export class FollowUpManagementService {
 
     const rows = await this.partnerFollowUpModel.findAll({
       where,
+      attributes: [
+        'id',
+        'nextFollowupDate',
+        'communicationType',
+        'partnerId',
+        'createdBy',
+      ],
       include: [
         {
           model: this.partnerModel,

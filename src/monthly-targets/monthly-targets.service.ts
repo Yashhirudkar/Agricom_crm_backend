@@ -4,6 +4,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/sequelize';
+import { QueryTypes } from 'sequelize';
 import { MonthlyTarget } from './models/monthly-target.model';
 import { SalesContract } from '../sales-contracts/models/sales-contract.model';
 import { CreateMonthlyTargetDto } from './dto/create-monthly-target.dto';
@@ -95,20 +96,31 @@ export class MonthlyTargetsService {
     const resolvedMonth = month || istNow.month;
     const resolvedYear = year || istNow.year;
 
-    const target = await this.monthlyTargetModel.findOne({
-      where: {
-        userId,
-        month: resolvedMonth,
-        year: resolvedYear,
-      },
-    });
+    const [target, completedMT] = await Promise.all([
+      this.monthlyTargetModel.findOne({
+        where: {
+          userId,
+          month: resolvedMonth,
+          year: resolvedYear,
+        },
+      }),
+      this.calculateCompletedMT(userId, resolvedMonth, resolvedYear),
+    ]);
 
-    const completedMT = await this.calculateCompletedMT(
-      userId,
+    return this.formatTargetWithStats(
+      target,
+      completedMT,
       resolvedMonth,
       resolvedYear,
     );
+  }
 
+  private formatTargetWithStats(
+    target: MonthlyTarget | null,
+    completedMT: number,
+    resolvedMonth: number,
+    resolvedYear: number,
+  ) {
     const targetMT = target ? parseFloat(target.targetMT as any) : 0;
     const isValidLockedTarget = Boolean(
       target && Number.isFinite(targetMT) && targetMT > 0 && target.isLocked,
@@ -124,14 +136,14 @@ export class MonthlyTargetsService {
       hasTarget: isValidLockedTarget,
       target: isValidLockedTarget
         ? {
-            id: target.id,
-            userId: target.userId,
-            month: target.month,
-            year: target.year,
+            id: target!.id,
+            userId: target!.userId,
+            month: target!.month,
+            year: target!.year,
             targetMT: targetMT,
-            isLocked: target.isLocked,
-            createdAt: target.createdAt,
-            updatedAt: target.updatedAt,
+            isLocked: target!.isLocked,
+            createdAt: target!.createdAt,
+            updatedAt: target!.updatedAt,
           }
         : null,
       stats: {
@@ -159,6 +171,8 @@ export class MonthlyTargetsService {
     // Check if target already exists for this month/year
     const existing = await this.monthlyTargetModel.findOne({
       where: { userId, month, year },
+      attributes: ['id'],
+      raw: true,
     });
 
     if (existing) {
@@ -168,13 +182,16 @@ export class MonthlyTargetsService {
       );
     }
 
-    const created = await this.monthlyTargetModel.create({
-      userId,
-      month,
-      year,
-      targetMT: dto.targetMT,
-      isLocked: true,
-    });
+    const [created, completedMT] = await Promise.all([
+      this.monthlyTargetModel.create({
+        userId,
+        month,
+        year,
+        targetMT: dto.targetMT,
+        isLocked: true,
+      }),
+      this.calculateCompletedMT(userId, month, year),
+    ]);
 
     this.logger.log(
       `[MonthlyTargetsService] User ${userId} set target ${dto.targetMT} MT for ${month}/${year}`,
@@ -191,51 +208,77 @@ export class MonthlyTargetsService {
       this.logger.warn(`Failed to emit sales-target:updated: ${err.message}`);
     }
 
-    return this.getTargetWithStats(userId, month, year);
+    return this.formatTargetWithStats(created, completedMT, month, year);
   }
 
   /**
    * Get all historical monthly targets for the sales user.
    */
   async getHistory(userId: number) {
-    const targets = await this.monthlyTargetModel.findAll({
-      where: { userId },
-      order: [
-        ['year', 'DESC'],
-        ['month', 'DESC'],
-      ],
-    });
-
-    const historyWithStats = await Promise.all(
-      targets.map(async (t) => {
-        const completedMT = await this.calculateCompletedMT(
-          userId,
-          t.month,
-          t.year,
-        );
-        const targetMT = parseFloat(t.targetMT as any);
-        const remainingMT = Math.max(0, targetMT - completedMT);
-        const progressPercentage =
-          targetMT > 0 ? Math.round((completedMT / targetMT) * 100) : 0;
-        const monthName = MONTH_NAMES[t.month - 1] || `Month ${t.month}`;
-
-        return {
-          id: t.id,
-          month: t.month,
-          year: t.year,
-          monthName,
-          targetMT,
-          completedMT: Number(completedMT.toFixed(2)),
-          remainingMT: Number(remainingMT.toFixed(2)),
-          progressPercentage,
-          isOverAchieved: completedMT > targetMT,
-          isLocked: t.isLocked,
-          createdAt: t.createdAt,
-        };
+    const [targets, monthlyRows] = await Promise.all([
+      this.monthlyTargetModel.findAll({
+        where: { userId },
+        order: [
+          ['year', 'DESC'],
+          ['month', 'DESC'],
+        ],
       }),
-    );
+      this.salesContractModel.sequelize.query<{
+        month: string | number;
+        year: string | number;
+        completedMT: string;
+      }>(
+        `
+        SELECT
+          EXTRACT(MONTH FROM COALESCE(sc.contract_date, (sc.created_at AT TIME ZONE 'Asia/Kolkata')::date))::int AS month,
+          EXTRACT(YEAR FROM COALESCE(sc.contract_date, (sc.created_at AT TIME ZONE 'Asia/Kolkata')::date))::int AS year,
+          COALESCE(SUM(sc.total_quantity), 0) AS "completedMT"
+        FROM sales_contracts sc
+        LEFT JOIN enquiries e ON e.id = sc.enquiry_id
+        WHERE COALESCE(e.created_by, sc.created_by) = :userId
+          AND COALESCE(sc.status, '') != 'Cancelled'
+        GROUP BY 1, 2
+        `,
+        {
+          replacements: { userId },
+          type: QueryTypes.SELECT,
+        },
+      ) as Promise<Array<{ month: number; year: number; completedMT: string | number }>>,
+    ]);
 
-    return historyWithStats;
+    const completedByMonthYear = new Map<string, number>();
+    for (const row of monthlyRows || []) {
+      const m = Number(row.month);
+      const y = Number(row.year);
+      completedByMonthYear.set(
+        `${y}-${m}`,
+        row.completedMT ? parseFloat(String(row.completedMT)) : 0,
+      );
+    }
+
+    return targets.map((t) => {
+      const completedMT =
+        completedByMonthYear.get(`${t.year}-${t.month}`) ?? 0;
+      const targetMT = parseFloat(t.targetMT as any);
+      const remainingMT = Math.max(0, targetMT - completedMT);
+      const progressPercentage =
+        targetMT > 0 ? Math.round((completedMT / targetMT) * 100) : 0;
+      const monthName = MONTH_NAMES[t.month - 1] || `Month ${t.month}`;
+
+      return {
+        id: t.id,
+        month: t.month,
+        year: t.year,
+        monthName,
+        targetMT,
+        completedMT: Number(completedMT.toFixed(2)),
+        remainingMT: Number(remainingMT.toFixed(2)),
+        progressPercentage,
+        isOverAchieved: completedMT > targetMT,
+        isLocked: t.isLocked,
+        createdAt: t.createdAt,
+      };
+    });
   }
 }
 

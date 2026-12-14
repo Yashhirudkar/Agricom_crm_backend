@@ -832,7 +832,7 @@ export class LeaveRequestsService {
   }
 
   async getLeaveRequests(
-    companyId: number,
+    companyId: number | null,
     query: GetLeaveRequestsFilterDto,
   ): Promise<{ data: LeaveRequest[]; meta: any }> {
     return this.queryService.getLeaveRequests(companyId, query);
@@ -867,7 +867,7 @@ export class LeaveRequestsService {
   }
 
   async getLeaveRequestsPaginated(
-    companyId: number,
+    companyId: number | null,
     tab: 'PENDING' | 'HISTORY',
     cursor?: string,
     limit?: number,
@@ -880,7 +880,7 @@ export class LeaveRequestsService {
     );
   }
 
-  async getManagerSummaryStats(companyId: number): Promise<any> {
+  async getManagerSummaryStats(companyId: number | null): Promise<any> {
     return this.queryService.getManagerSummaryStats(companyId);
   }
 }

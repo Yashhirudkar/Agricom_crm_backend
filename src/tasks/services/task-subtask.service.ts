@@ -110,15 +110,23 @@ export class TaskSubtaskService {
     clientId: number,
     subtaskIds: number[],
   ): Promise<void> {
+    if (!subtaskIds || subtaskIds.length === 0) return;
     const transaction = await this.taskModel.sequelize.transaction();
     try {
-      for (let i = 0; i < subtaskIds.length; i++) {
-        await this.taskModel.update(
-          { displayOrder: i },
-          {
-            where: { id: subtaskIds[i], parentTaskId: parentId, clientId },
-            transaction,
-          },
+      const pairs = subtaskIds
+        .map((id, idx) => ({ id: Math.trunc(Number(id)), idx }))
+        .filter((p) => Number.isSafeInteger(p.id) && p.id > 0);
+      if (pairs.length > 0) {
+        const valuesClause = pairs.map((p) => `(${p.id}, ${p.idx})`).join(', ');
+        await this.taskModel.sequelize.query(
+          `UPDATE tasks AS t
+           SET "displayOrder" = v.ord, "updatedAt" = NOW()
+           FROM (VALUES ${valuesClause}) AS v(id, ord)
+           WHERE t.id = v.id
+             AND t."parentTaskId" = :parentId
+             AND t."clientId" = :clientId
+             AND t."deletedAt" IS NULL`,
+          { replacements: { parentId, clientId }, transaction },
         );
       }
       await transaction.commit();

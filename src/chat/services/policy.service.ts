@@ -1001,21 +1001,134 @@ export class PolicyService {
       type: 'SELECT',
     })) as { id: number }[];
 
-    const accessibleIds: number[] = [];
+    const candidateIds = candidates.map((c) => Number(c.id)).filter((id) => id > 0);
+    if (candidateIds.length === 0) {
+      this.accessibleIdsCache.set(cacheKey, {
+        ids: [],
+        expiresAt: Date.now() + 60000,
+      });
+      return [];
+    }
 
-    await Promise.all(
-      candidates.map(async (c) => {
-        const { hasAccess } = await this.checkConversationAccess(
-          c.id,
-          userId,
-          companyId,
-          userType,
-        );
-        if (hasAccess) {
-          accessibleIds.push(c.id);
-        }
-      }),
+    // Batch-load conversations, user memberships, VIEW overrides, and user role/employee once
+    const [conversations, memberRows, overrideRows, userRoleName, emp] =
+      await Promise.all([
+        this.conversationModel.findAll({
+          where: { id: { [Op.in]: candidateIds } },
+          include: [ConversationSetting],
+        }),
+        this.memberModel.findAll({
+          where: { conversationId: { [Op.in]: candidateIds }, userId },
+          attributes: ['conversationId'],
+          raw: true,
+        }),
+        userType === 'super_admin'
+          ? Promise.resolve([])
+          : this.overrideModel.findAll({
+              where: {
+                conversationId: { [Op.in]: candidateIds },
+                permission: 'VIEW',
+              },
+              raw: true,
+            }),
+        userType === 'super_admin'
+          ? Promise.resolve(null)
+          : this.getUserActiveRoleName(userId, companyId),
+        userType === 'super_admin'
+          ? Promise.resolve(null)
+          : this.employeeModel.findOne({
+              where: { userId, companyId },
+              attributes: ['id', 'departmentId', 'designationId', 'branchId'],
+              raw: true,
+            }),
+      ]);
+
+    const memberConvIds = new Set(
+      (memberRows || []).map((m: any) => Number(m.conversationId)),
     );
+    const overridesByConv = new Map<number, any[]>();
+    for (const ov of overrideRows || []) {
+      const cId = Number((ov as any).conversationId);
+      const list = overridesByConv.get(cId) || [];
+      list.push(ov);
+      overridesByConv.set(cId, list);
+    }
+
+    const accessibleIds: number[] = [];
+    for (const conversation of conversations) {
+      if (
+        memberConvIds.has(conversation.id) ||
+        userType === 'super_admin'
+      ) {
+        accessibleIds.push(conversation.id);
+        continue;
+      }
+
+      const security = this.resolveSecurityFlags(conversation);
+      const overrides = overridesByConv.get(conversation.id) || [];
+      let hasOverride = false;
+
+      if (overrides.length > 0) {
+        for (const ov of overrides) {
+          if (ov.principalType === PrincipalType.ROLE && userRoleName) {
+            if (userRoleName.toLowerCase() === ov.principalId?.toLowerCase()) {
+              hasOverride = true;
+              break;
+            }
+          }
+          if (ov.principalType === PrincipalType.EMPLOYEE) {
+            if (
+              Number(ov.principalId) === userId ||
+              (emp && Number(ov.principalId) === emp.id)
+            ) {
+              hasOverride = true;
+              break;
+            }
+          }
+          if (ov.principalType === PrincipalType.DEPARTMENT && emp) {
+            if (Number(ov.principalId) === emp.departmentId) {
+              hasOverride = true;
+              break;
+            }
+          }
+          if (ov.principalType === PrincipalType.DESIGNATION && emp) {
+            if (Number(ov.principalId) === emp.designationId) {
+              hasOverride = true;
+              break;
+            }
+          }
+          if (ov.principalType === PrincipalType.BRANCH && emp) {
+            if (Number(ov.principalId) === emp.branchId) {
+              hasOverride = true;
+              break;
+            }
+          }
+          if (ov.principalType === PrincipalType.REPORTING_MANAGER && emp) {
+            const isManager = await this.checkIfIsManagerOfAnyMember(
+              conversation.id,
+              emp.id,
+            );
+            if (isManager) {
+              hasOverride = true;
+              break;
+            }
+          }
+        }
+      }
+
+      if (hasOverride) {
+        accessibleIds.push(conversation.id);
+        continue;
+      }
+
+      if (
+        !security.nobodyOverride &&
+        conversation.visibility === VisibilityType.PUBLIC &&
+        !security.hideApi
+      ) {
+        accessibleIds.push(conversation.id);
+      }
+    }
 
     // Cache the result for 60 seconds
     this.accessibleIdsCache.set(cacheKey, {

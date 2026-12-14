@@ -62,7 +62,8 @@ export class ExchangeRateRepository {
   }
 
   async hasAnyRates(): Promise<boolean> {
-    return (await this.exchangeRateModel.count()) > 0;
+    const count = await this.exchangeRateModel.count();
+    return count > 0;
   }
 
   async countRates(): Promise<number> {

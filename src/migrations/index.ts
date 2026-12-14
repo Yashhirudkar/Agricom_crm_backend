@@ -39,6 +39,11 @@ import * as phase38 from './phase-38-packing-lists';
 import * as phase39 from './phase-39-shipment-selected-freight';
 import * as phase40 from './phase-40-structured-transport-destination';
 import * as phase41 from './phase-41-equipment-option-deduplication';
+import * as phase42 from './phase-42-freight-quote-route-path';
+import * as phase43 from './phase-43-proforma-invoices';
+import * as phase44 from './phase-44-performance-indexes';
+import * as phase45 from './phase-45-proforma-invoice-payment-breakdown';
+import * as phase46 from './phase-46-sales-contract-advance-percentage';
 
 export interface MigrationPhase {
   phase: string;
@@ -93,4 +98,9 @@ export const ALL_PHASES: MigrationPhase[] = [
   phase39,
   phase40,
   phase41,
+  phase42,
+  phase43,
+  phase44,
+  phase45,
+  phase46,
 ];

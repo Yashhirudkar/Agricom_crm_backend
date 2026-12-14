@@ -30,6 +30,7 @@ export class PartnerDynamicValuesService {
   private async validatePartner(partnerId: number): Promise<Partner> {
     const partner = await this.partnerModel.findOne({
       where: { id: partnerId, isActive: true },
+      attributes: ['id', 'partnerRoleId'],
     });
     if (!partner) {
       throw new NotFoundException(
@@ -60,11 +61,19 @@ export class PartnerDynamicValuesService {
   }> {
     const partner = await this.validatePartner(partnerId);
 
-    // Get the active config for this partner's role
-    const activeConfig = await this.configModel.findOne({
-      where: { partnerRoleId: partner.partnerRoleId, isActive: true },
-      order: [['version', 'DESC']],
-    });
+    // Fetch active config and saved values concurrently
+    const [activeConfig, savedValues] = await Promise.all([
+      this.configModel.findOne({
+        where: { partnerRoleId: partner.partnerRoleId, isActive: true },
+        order: [['version', 'DESC']],
+      }),
+      this.valuesModel.findOne({
+        where: { partnerId },
+        attributes: ['valuesJson', 'schemaVersion'],
+        order: [['updatedAt', 'DESC']],
+        raw: true,
+      }),
+    ]);
 
     if (!activeConfig) {
       return {
@@ -77,18 +86,6 @@ export class PartnerDynamicValuesService {
         schemaVersion: null,
       };
     }
-
-    // Get this partner's saved values (if any) — most recent for this partner
-    const savedValues = await this.valuesModel.findOne({
-      where: { partnerId },
-      include: [
-        {
-          model: PartnerRoleDynamicConfig,
-          attributes: ['id', 'configName', 'version', 'schemaJson'],
-        },
-      ],
-      order: [['updatedAt', 'DESC']],
-    });
 
     return {
       hasConfig: true,
@@ -122,22 +119,24 @@ export class PartnerDynamicValuesService {
   ): Promise<PartnerDynamicValues> {
     const partner = await this.validatePartner(partnerId);
 
-    // Guard: Partner's role must have an active dynamic schema configured.
-    // Without a schema, saving values is meaningless and should be rejected.
-    const activeConfigForRole = await this.configModel.findOne({
-      where: { partnerRoleId: partner.partnerRoleId, isActive: true },
-    });
+    // Fetch role's active config and submitted config concurrently
+    const [activeConfigForRole, config] = await Promise.all([
+      this.configModel.findOne({
+        where: { partnerRoleId: partner.partnerRoleId, isActive: true },
+        attributes: ['id'],
+        raw: true,
+      }),
+      this.configModel.findOne({
+        where: { id: dto.configId, isActive: true },
+      }),
+    ]);
+
     if (!activeConfigForRole) {
       throw new BadRequestException(
         'Dynamic configuration not defined for selected partner role. ' +
           'A Super Admin must configure the Additional Information schema first.',
       );
     }
-
-    // Validate the submitted configId is active
-    const config = await this.configModel.findOne({
-      where: { id: dto.configId, isActive: true },
-    });
 
     if (!config) {
       throw new BadRequestException(
@@ -154,58 +153,62 @@ export class PartnerDynamicValuesService {
       );
     }
 
-    return await this.sequelize.transaction(async (transaction) => {
-      // Check if a values record already exists for this partner+config combination
-      const existing = await this.valuesModel.findOne({
-        where: { partnerId, configId: dto.configId },
-        transaction,
+    const { result, isCreate, prevSchemaVersion } =
+      await this.sequelize.transaction(async (transaction) => {
+        const existing = await this.valuesModel.findOne({
+          where: { partnerId, configId: dto.configId },
+          transaction,
+        });
+
+        let saved: PartnerDynamicValues;
+        const created = !existing;
+        const oldVersion = existing?.schemaVersion;
+
+        if (existing) {
+          saved = await existing.update(
+            {
+              valuesJson: dto.valuesJson,
+              schemaVersion: config.version,
+            },
+            { transaction },
+          );
+        } else {
+          saved = await this.valuesModel.create(
+            {
+              partnerId,
+              configId: dto.configId,
+              schemaVersion: config.version,
+              valuesJson: dto.valuesJson,
+            },
+            { transaction },
+          );
+        }
+
+        return {
+          result: saved,
+          isCreate: created,
+          prevSchemaVersion: oldVersion,
+        };
       });
 
-      let result: PartnerDynamicValues;
-      const isCreate = !existing;
-
-      if (existing) {
-        // Update existing values
-        await existing.update(
-          {
-            valuesJson: dto.valuesJson,
-            schemaVersion: config.version, // Refresh schema_version on every save
-          },
-          { transaction },
-        );
-        result = await existing.reload({ transaction });
-      } else {
-        // Create new values record
-        result = await this.valuesModel.create(
-          {
-            partnerId,
-            configId: dto.configId,
-            schemaVersion: config.version, // Capture version at save time (Correction 3)
-            valuesJson: dto.valuesJson,
-          },
-          { transaction },
-        );
-      }
-
-      // Audit log
-      await this.auditService.writeLog({
-        clientId: user?.clientId || null,
-        companyId: user?.companyId || null,
-        userId: user?.userId || null,
-        entityType: 'PartnerAdditionalInfo',
-        entityId: partnerId,
-        action: isCreate ? 'CREATE' : 'UPDATE',
-        oldValue: isCreate
-          ? null
-          : { configId: dto.configId, schemaVersion: existing?.schemaVersion },
-        newValue: {
-          configId: dto.configId,
-          schemaVersion: config.version,
-          valuesJson: dto.valuesJson,
-        },
-      });
-
-      return result;
+    // Audit log post-commit so transaction lock isn't held during audit insert
+    await this.auditService.writeLog({
+      clientId: user?.clientId || null,
+      companyId: user?.companyId || null,
+      userId: user?.userId || null,
+      entityType: 'PartnerAdditionalInfo',
+      entityId: partnerId,
+      action: isCreate ? 'CREATE' : 'UPDATE',
+      oldValue: isCreate
+        ? null
+        : { configId: dto.configId, schemaVersion: prevSchemaVersion },
+      newValue: {
+        configId: dto.configId,
+        schemaVersion: config.version,
+        valuesJson: dto.valuesJson,
+      },
     });
+
+    return result;
   }
 }

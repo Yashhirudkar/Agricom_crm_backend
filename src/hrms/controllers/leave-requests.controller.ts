@@ -104,8 +104,10 @@ export class LeaveRequestsController {
   @Get()
   @RequirePermission('leave:approve')
   getLeaveRequests(@Query() query: GetLeaveRequestsFilterDto, @Request() req) {
-    const companyId = req.user.companyId;
-    if (!companyId)
+    const isSuperAdmin =
+      req.user?.type === 'super_admin' || req.user?.isInternalAI === true;
+    const companyId = req.user.companyId ?? null;
+    if (!companyId && !isSuperAdmin)
       throw new BadRequestException('Company context is required');
     return this.leaveRequestsService.getLeaveRequests(companyId, query);
   }
@@ -194,8 +196,10 @@ export class LeaveRequestsController {
     @Query() query: GetPaginatedLeaveRequestsDto,
     @Request() req,
   ) {
-    const companyId = req.user.companyId;
-    if (!companyId)
+    const isSuperAdmin =
+      req.user?.type === 'super_admin' || req.user?.isInternalAI === true;
+    const companyId = req.user.companyId ?? null;
+    if (!companyId && !isSuperAdmin)
       throw new BadRequestException('Company context is required');
     const tab = query.tab ?? 'PENDING';
     const cursor = query.cursor;
@@ -215,8 +219,10 @@ export class LeaveRequestsController {
   @Get('manager-stats')
   @RequirePermission('leave:approve')
   async getManagerSummaryStats(@Request() req) {
-    const companyId = req.user.companyId;
-    if (!companyId)
+    const isSuperAdmin =
+      req.user?.type === 'super_admin' || req.user?.isInternalAI === true;
+    const companyId = req.user.companyId ?? null;
+    if (!companyId && !isSuperAdmin)
       throw new BadRequestException('Company context is required');
     return this.leaveRequestsService.getManagerSummaryStats(companyId);
   }

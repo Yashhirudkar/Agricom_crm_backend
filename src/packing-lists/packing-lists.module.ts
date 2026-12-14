@@ -16,6 +16,7 @@ import { StuffingExecutionGroupItem } from '../sales-contracts/models/stuffing-e
 import { PurchaseContract } from '../purchase-contracts/models/purchase-contract.model';
 import { BusinessTransaction } from '../system/models/business-transaction.model';
 import { RbacModule } from '../rbac/modules/rbac.module';
+import { AuditModule } from '../audit/modules/audit.module';
 
 @Module({
   imports: [
@@ -33,6 +34,7 @@ import { RbacModule } from '../rbac/modules/rbac.module';
     ]),
     ExportInvoicesModule,
     RbacModule,
+    AuditModule,
   ],
   controllers: [PackingListsController],
   providers: [PackingListsService, PackingListNumberService],

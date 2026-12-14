@@ -1,6 +1,6 @@
 import { Injectable, Logger, BadRequestException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/sequelize';
-import { col, Op, Sequelize, where } from 'sequelize';
+import { col, literal, Op, Sequelize, where } from 'sequelize';
 import { PurchaseContract } from '../purchase-contracts/models/purchase-contract.model';
 import { PurchaseContractItem } from '../purchase-contracts/models/purchase-contract-item.model';
 import { PurchaseContractShipment } from '../purchase-contracts/models/purchase-contract-shipment.model';
@@ -78,6 +78,8 @@ export class StockService {
     const hierarchy = this.calculationService.buildHierarchy(
       rawContracts,
       rawShipments,
+      undefined,
+      { includeMovements: false },
     );
     await this.addDashboardInrConversions(hierarchy);
     return this.calculationService.calculateDashboardSummary(hierarchy);
@@ -204,15 +206,38 @@ export class StockService {
     let loadedShipment = shipment;
     if (!loadedShipment.salesContract || !loadedShipment.salesContract.items) {
       const found = await this.shipmentModel.findByPk(shipment.id, {
+        attributes: [
+          'id',
+          'salesContractId',
+          'companyId',
+          'quantity',
+          'origin',
+          'portOfLoading',
+          'originCountry',
+        ],
         include: [
           {
             model: SalesContract,
             as: 'salesContract',
+            attributes: [
+              'id',
+              'companyId',
+              'originLocationName',
+              'portOfLoading',
+              'originCountry',
+            ],
             include: [
               {
                 model: SalesContractItem,
                 as: 'items',
-                include: [{ model: Product, as: 'product' }],
+                attributes: ['id', 'productId'],
+                include: [
+                  {
+                    model: Product,
+                    as: 'product',
+                    attributes: ['id', 'name'],
+                  },
+                ],
               },
             ],
           },
@@ -221,9 +246,9 @@ export class StockService {
       if (found) loadedShipment = found;
     }
 
-    const { portCountryMap, countrySet } = await this.loadPortAndCountryMaps();
-    const shipmentLinks = await this.fetchShipmentPurchaseContractLinks([
-      loadedShipment.id,
+    const [{ portCountryMap, countrySet }, shipmentLinks] = await Promise.all([
+      this.loadPortAndCountryMaps(),
+      this.fetchShipmentPurchaseContractLinks([loadedShipment.id]),
     ]);
     const linkedPurchaseContract =
       shipmentLinks.length === 1 ? shipmentLinks[0].purchaseContract : null;
@@ -246,9 +271,25 @@ export class StockService {
       loadedShipment.companyId ||
       loadedShipment.salesContract?.companyId;
 
-    const { data: countryGroups } = await this.getStockList(
-      {},
-      effectiveCompanyId,
+    const rawContractsPromise = this.fetchRawContracts({
+      companyId: effectiveCompanyId,
+      portCountryMap,
+      countrySet,
+    });
+    const [rawContracts, rawShipments] = await Promise.all([
+      rawContractsPromise,
+      this.fetchExecutedShipments({
+        companyId: effectiveCompanyId,
+        portCountryMap,
+        countrySet,
+        stockContracts: rawContractsPromise,
+      }),
+    ]);
+    const countryGroups = this.calculationService.buildHierarchy(
+      rawContracts,
+      rawShipments,
+      undefined,
+      { includeMovements: false },
     );
 
     const countryClean = (resolvedCountry || '').trim().toLowerCase();
@@ -286,10 +327,16 @@ export class StockService {
     portCountryMap: Map<string, string>;
     countrySet: Map<string, string>;
   }> {
-    const ports = await this.portModel.findAll({
-      include: [{ model: Country, attributes: ['id', 'name'] }],
-      attributes: ['id', 'portName', 'countryId'],
-    });
+    const [ports, countries] = await Promise.all([
+      this.portModel.findAll({
+        include: [{ model: Country, attributes: ['id', 'name'] }],
+        attributes: ['id', 'portName', 'countryId'],
+      }),
+      this.countryModel.findAll({
+        attributes: ['id', 'name'],
+      }),
+    ]);
+
     const portCountryMap = new Map<string, string>();
     for (const p of ports) {
       if (p.portName && p.country?.name) {
@@ -300,9 +347,6 @@ export class StockService {
       }
     }
 
-    const countries = await this.countryModel.findAll({
-      attributes: ['id', 'name'],
-    });
     const countrySet = new Map<string, string>();
     for (const c of countries) {
       if (c.name) {
@@ -361,6 +405,25 @@ export class StockService {
     // 2. Batch Query: Purchase Contracts with eager associations
     const contracts = await this.purchaseContractModel.findAll({
       where: whereClause,
+      attributes: [
+        'id',
+        'salesContractId',
+        'contractNumber',
+        'loadingCountry',
+        'placeOfLoading',
+        'quantity',
+        'ratePerMt',
+        'currencyCode',
+        'status',
+        'cropYear',
+        'packingType',
+        'incoterm',
+        'contractDate',
+        'createdAt',
+        'sellerId',
+        'buyerId',
+        'businessTransactionId',
+      ],
       include: [
         {
           model: BusinessTransaction,
@@ -401,8 +464,9 @@ export class StockService {
             {
               model: SalesContractItem,
               as: 'items',
+              separate: true,
               required: false,
-              attributes: ['id', 'quantity'],
+              attributes: ['id', 'salesContractId', 'quantity'],
               include: [
                 {
                   model: Product,
@@ -417,9 +481,11 @@ export class StockService {
         {
           model: PurchaseContractItem,
           as: 'items',
+          separate: true,
           required: false,
           attributes: [
             'id',
+            'purchaseContractId',
             'productId',
             'productName',
             'quantity',
@@ -677,11 +743,9 @@ export class StockService {
     } = params;
 
     const andConditions: any[] = [
-      Sequelize.literal(`EXISTS (
-          SELECT 1 FROM shipment_stuffings ss
-          WHERE ss.shipment_id = "SalesContractShipment"."id"
-          AND ss.stuffing_status = 'Completed'
-        )`),
+      literal(
+        `EXISTS (SELECT 1 FROM shipment_stuffings ss WHERE ss.shipment_id = "SalesContractShipment"."id" AND ss.stuffing_status = 'Completed')`,
+      ),
     ];
     if (companyId) {
       andConditions.push({
@@ -695,10 +759,24 @@ export class StockService {
       });
     }
 
-    const whereClause = { [Op.and]: andConditions };
+    const whereClause =
+      andConditions.length > 0 ? { [Op.and]: andConditions } : {};
 
     const shipments = await this.shipmentModel.findAll({
       where: whereClause,
+      attributes: [
+        'id',
+        'salesContractId',
+        'shipmentNo',
+        'shipmentReference',
+        'quantity',
+        'shipmentDate',
+        'origin',
+        'portOfLoading',
+        'originCountry',
+        'companyId',
+        'businessTransactionId',
+      ],
       include: [
         {
           model: BusinessTransaction,
@@ -720,6 +798,16 @@ export class StockService {
         {
           model: SalesContract,
           as: 'salesContract',
+          attributes: [
+            'id',
+            'companyId',
+            'contractNumber',
+            'originLocationName',
+            'portOfLoading',
+            'originCountry',
+            'buyerId',
+            'sellerId',
+          ],
           required: false,
           include: [
             {
@@ -737,7 +825,9 @@ export class StockService {
             {
               model: SalesContractItem,
               as: 'items',
+              separate: true,
               required: false,
+              attributes: ['id', 'salesContractId', 'productId'],
               include: [
                 {
                   model: Product,
@@ -1055,15 +1145,38 @@ export class StockService {
 
     return this.shipmentLinkModel.findAll({
       where: { shipmentId: { [Op.in]: shipmentIds } },
+      attributes: [
+        'id',
+        'shipmentId',
+        'purchaseContractId',
+        'purchaseContractItemId',
+        'allocatedQuantity',
+      ],
       include: [
         {
           model: PurchaseContract,
           as: 'purchaseContract',
+          attributes: [
+            'id',
+            'contractNumber',
+            'loadingCountry',
+            'placeOfLoading',
+            'sellerId',
+            'salesContractId',
+            'businessTransactionId',
+          ],
           required: false,
           include: [
             {
               model: PurchaseContractItem,
               as: 'items',
+              separate: true,
+              attributes: [
+                'id',
+                'purchaseContractId',
+                'productId',
+                'productName',
+              ],
               required: false,
               include: [
                 {

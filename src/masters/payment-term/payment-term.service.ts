@@ -9,9 +9,12 @@ import { PaymentTerm } from './payment-term.model';
 import { CreatePaymentTermDto } from './dto/create-payment-term.dto';
 import { UpdatePaymentTermDto } from './dto/update-payment-term.dto';
 import { QueryPaymentTermDto } from './dto/query-payment-term.dto';
+import { TtlCache } from '../../common/utils/ttl-cache';
 
 @Injectable()
 export class PaymentTermService {
+  private readonly listCache = new TtlCache<any>(120_000, 200);
+
   constructor(
     @InjectModel(PaymentTerm)
     private readonly model: typeof PaymentTerm,
@@ -45,10 +48,31 @@ export class PaymentTermService {
           .replace(/^_+|_+$/g, '')
           .slice(0, 40) || 'PT';
 
-      code = baseCode;
-      let counter = 1;
-      while (await this.model.findOne({ where: { code } })) {
-        code = `${baseCode.slice(0, 35)}_${counter++}`;
+      const prefix = baseCode.slice(0, 35);
+      const existingCodes = await this.model.findAll({
+        where: {
+          [Op.or]: [
+            { code: baseCode },
+            { code: { [Op.like]: `${prefix}_%` } },
+          ],
+        },
+        attributes: ['code'],
+        raw: true,
+      });
+
+      if (Array.isArray(existingCodes)) {
+        const usedCodes = new Set(existingCodes.map((r) => r.code));
+        code = baseCode;
+        let counter = 1;
+        while (usedCodes.has(code)) {
+          code = `${prefix}_${counter++}`;
+        }
+      } else {
+        code = baseCode;
+        let counter = 1;
+        while (await this.model.findOne({ where: { code } })) {
+          code = `${prefix}_${counter++}`;
+        }
       }
     } else {
       const existingByCode = await this.model.findOne({ where: { code } });
@@ -66,7 +90,7 @@ export class PaymentTermService {
       }
     }
 
-    return this.model.create({
+    const created = await this.model.create({
       ...dto,
       code,
       name: trimmedName,
@@ -75,6 +99,8 @@ export class PaymentTermService {
       createdBy: user?.userId,
       companyId: user?.companyId,
     } as any);
+    this.listCache.clear();
+    return created;
   }
 
   async findAll(query: QueryPaymentTermDto & { companyId?: number }) {
@@ -82,6 +108,13 @@ export class PaymentTermService {
     const isUnpaginated = !page && !limit;
     const effectiveLimit = limit ? Number(limit) : isUnpaginated ? 1000 : 10;
     const effectivePage = page ? Number(page) : 1;
+    const cacheKey = !search
+      ? `list:${companyId || 'all'}:${status ?? 'Active'}:${effectivePage}:${effectiveLimit}`
+      : null;
+    if (cacheKey) {
+      const cached = this.listCache.get(cacheKey);
+      if (cached) return cached;
+    }
     const offset = (effectivePage - 1) * effectiveLimit;
 
     const whereConditions: any[] = [];
@@ -126,13 +159,17 @@ export class PaymentTermService {
       ],
     });
 
-    return {
+    const result = {
       data: rows,
       total: count,
       page: effectivePage,
       limit: effectiveLimit,
       totalPages: Math.ceil(count / effectiveLimit),
     };
+    if (cacheKey) {
+      this.listCache.set(cacheKey, result);
+    }
+    return result;
   }
 
   async findOne(id: number, companyId?: number): Promise<PaymentTerm> {
@@ -189,17 +226,20 @@ export class PaymentTermService {
       ...dto,
       updatedBy: user?.userId,
     });
+    this.listCache.clear();
     return item.reload();
   }
 
   async remove(id: number, user?: any): Promise<PaymentTerm> {
     const item = await this.findOne(id, user?.companyId);
     await item.update({ status: 'Inactive', updatedBy: user?.userId });
+    this.listCache.clear();
     return item.reload();
   }
 
   async removePermanent(id: number, companyId?: number): Promise<void> {
     const item = await this.findOne(id, companyId);
     await item.destroy();
+    this.listCache.clear();
   }
 }

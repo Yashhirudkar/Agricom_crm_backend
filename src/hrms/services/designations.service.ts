@@ -312,7 +312,7 @@ export class DesignationsService {
       order: [[sortBy, sortOrder]],
       include: [
         { model: Department, attributes: ['id', 'name'] },
-        { model: Employee, attributes: ['id'] },
+        { model: Employee, separate: true, attributes: ['id', 'designationId'] },
       ],
     });
 

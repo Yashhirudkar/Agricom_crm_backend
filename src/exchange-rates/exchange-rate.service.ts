@@ -13,6 +13,7 @@ import {
 } from './repositories/exchange-rate.repository';
 import { ExchangeRateSyncResponseDto } from './dto/exchange-rate-sync-response.dto';
 import { ExchangeRateTickerResponseDto } from './dto/exchange-rate-ticker-response.dto';
+import { TtlCache } from '../common/utils/ttl-cache';
 
 interface ExchangeRateHostResponse {
   success?: boolean;
@@ -63,6 +64,11 @@ function getHttpErrorResponse(error: unknown): HttpErrorResponse | undefined {
 @Injectable()
 export class ExchangeRateService {
   private readonly logger = new Logger(ExchangeRateService.name);
+  private readonly rateCache = new TtlCache<any>(300_000, 200);
+  private readonly tickerCache = new TtlCache<ExchangeRateTickerResponseDto>(
+    60_000,
+    5,
+  );
 
   constructor(
     private readonly configService: ConfigService,
@@ -71,10 +77,15 @@ export class ExchangeRateService {
   ) {}
 
   async getLatestRate(currency: string): Promise<number | null> {
-    const rate = await this.repository.findLatestRate(
-      currency.trim().toUpperCase(),
-    );
-    return rate ? Number(rate.exchangeRate) : null;
+    const normalized = currency.trim().toUpperCase();
+    const cacheKey = `latest:${normalized}`;
+    const cached = this.rateCache.get(cacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const rate = await this.repository.findLatestRate(normalized);
+    const result = rate ? Number(rate.exchangeRate) : null;
+    return this.rateCache.set(cacheKey, result);
   }
 
   async getLatestRates(currencies: string[]): Promise<ExchangeRate[]> {
@@ -82,6 +93,11 @@ export class ExchangeRateService {
   }
 
   async getTickerRates(): Promise<ExchangeRateTickerResponseDto> {
+    const cached = this.tickerCache.get('ticker');
+    if (cached) {
+      return cached;
+    }
+
     const currencies = await this.repository.getCurrenciesInUse();
     const [records, hasStoredRates] = await Promise.all([
       this.repository.findLatestRates(currencies),
@@ -117,13 +133,13 @@ export class ExchangeRateService {
       .filter((effectiveDate) => effectiveDate < today)
       .sort();
 
-    return {
+    return this.tickerCache.set('ticker', {
       rates,
       usingPreviousRates: previousRates.length > 0,
       hasStoredRates,
       missingCurrencies,
       previousRatesDate: previousRates[0] || null,
-    };
+    });
   }
 
   async syncRates(forceRefresh = false): Promise<ExchangeRateSyncResponseDto> {
@@ -251,6 +267,8 @@ export class ExchangeRateService {
         .filter((currency) => currency !== TARGET_CURRENCY);
       this.logger.log(`Parsed currencies: ${savedCurrencies.join(', ')}`);
       await this.repository.upsertRates(rates);
+      this.rateCache.clear();
+      this.tickerCache.clear();
       this.logger.log(
         `Exchange rates inserted: ${savedCurrencies.map((currency) => `${currency} -> ${TARGET_CURRENCY}`).join(', ')}`,
       );
@@ -407,6 +425,8 @@ export class ExchangeRateService {
                     source: SOURCE,
                   },
                 ]);
+                this.rateCache.clear();
+                this.tickerCache.clear();
               } catch (upsertError) {
                 this.logger.warn(
                   `Failed to cache on-demand exchange rate for ${code}: ${

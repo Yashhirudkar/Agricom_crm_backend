@@ -15,7 +15,13 @@ export class AuditContextInterceptor implements NestInterceptor {
 
     if (store) {
       if (request.user) {
-        store.userId = request.user.userId || request.user.id;
+        const numericUserId =
+          typeof request.user.userId === 'number'
+            ? request.user.userId
+            : typeof request.user.id === 'number'
+              ? request.user.id
+              : undefined;
+        store.userId = numericUserId;
         store.clientId = request.user.clientId;
       }
       // Assuming companyId is passed via header or body

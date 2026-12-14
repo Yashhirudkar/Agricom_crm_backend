@@ -1,4 +1,4 @@
-import { CreateFreightQuoteDto } from '../dto/create-freight-quote.dto';
+import type { CreateFreightQuoteDto } from '../dto/create-freight-quote.dto';
 
 export const SHIPMENTS_MANAGEMENT_SYNC_SOURCE = 'shipments_management';
 
@@ -51,6 +51,119 @@ export function isRailOriginTransportMode(
   return mode === 'rail' || mode.includes('rail') || mode.includes('wagon');
 }
 
+export function normalizeTransportModeToken(
+  raw?: string | null,
+): 'Road' | 'Sea' | 'Rail' | 'Air' | null {
+  const token = String(raw ?? '')
+    .trim()
+    .toLowerCase();
+  if (!token) return null;
+  if (token === 'rail' || token.includes('rail') || token.includes('wagon')) {
+    return 'Rail';
+  }
+  if (
+    token === 'sea' ||
+    token === 'ship' ||
+    token === 'bulk' ||
+    token.includes('sea') ||
+    token.includes('vessel')
+  ) {
+    return 'Sea';
+  }
+  if (token === 'air' || token.includes('air')) {
+    return 'Air';
+  }
+  if (token === 'road' || token.includes('road') || token.includes('truck')) {
+    return 'Road';
+  }
+  return null;
+}
+
+export function resolveLogisticsTransportMode(params: {
+  salesContract?: {
+    originTransportMode?: string | null;
+    destinationTransportMode?: string | null;
+    transportMode?: string | null;
+  } | null;
+  shipment?: {
+    originTransportMode?: string | null;
+    destinationTransportMode?: string | null;
+    transportMode?: string | null;
+    shipmentType?: string | null;
+  } | null;
+  enquiry?: {
+    shipmentMode?: string | null;
+    shipmentType?: string | null;
+  } | null;
+  currentTransportMode?: string | null;
+}): 'Road' | 'Sea' | 'Rail' | 'Air' {
+  const { salesContract, shipment, enquiry, currentTransportMode } = params || {};
+
+  if (salesContract?.originTransportMode) {
+    const resolvedFromOrigin = normalizeTransportModeToken(
+      salesContract.originTransportMode,
+    );
+    if (resolvedFromOrigin) return resolvedFromOrigin;
+  }
+
+  if (salesContract?.destinationTransportMode) {
+    const resolvedFromDest = normalizeTransportModeToken(
+      salesContract.destinationTransportMode,
+    );
+    if (resolvedFromDest) return resolvedFromDest;
+  }
+
+  if (
+    shipment?.originTransportMode ||
+    shipment?.destinationTransportMode ||
+    shipment?.transportMode
+  ) {
+    const resolvedFromShipment = normalizeTransportModeToken(
+      shipment.originTransportMode ||
+        shipment.destinationTransportMode ||
+        shipment.transportMode,
+    );
+    if (resolvedFromShipment) return resolvedFromShipment;
+  }
+
+  if (enquiry?.shipmentMode) {
+    const resolvedFromEnquiryMode = normalizeTransportModeToken(
+      enquiry.shipmentMode,
+    );
+    if (resolvedFromEnquiryMode) return resolvedFromEnquiryMode;
+  }
+
+  const shipmentTypeToken = String(
+    enquiry?.shipmentType ?? shipment?.shipmentType ?? '',
+  )
+    .trim()
+    .toUpperCase();
+  if (shipmentTypeToken) {
+    if (
+      shipmentTypeToken === 'WAGON' ||
+      shipmentTypeToken === 'TRUCK_WAGON' ||
+      shipmentTypeToken === 'TRUCK + WAGON'
+    ) {
+      return 'Rail';
+    }
+    if (shipmentTypeToken === 'FCL' || shipmentTypeToken === 'VESSEL') {
+      return 'Sea';
+    }
+    if (shipmentTypeToken === 'TRUCK') {
+      return 'Road';
+    }
+  }
+
+  if (salesContract?.transportMode) {
+    const resolvedFromScMode = normalizeTransportModeToken(
+      salesContract.transportMode,
+    );
+    if (resolvedFromScMode) return resolvedFromScMode;
+  }
+
+  return normalizeTransportModeToken(currentTransportMode) || 'Road';
+}
+
 /**
  * Returns deduplicated positive integer sibling shipment IDs only when:
  * - sync was initiated from Shipments Management Freight Allocation
@@ -93,6 +206,37 @@ export function stripRailSyncControlFields<T extends Record<string, any>>(
     ...cleanDto
   } = (dto || {}) as any;
   return cleanDto;
+}
+
+export function normalizeRoutePath(value: unknown): string[] | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+
+  let rawItems: unknown[] | null = null;
+  if (Array.isArray(value)) {
+    rawItems = value;
+  } else if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        rawItems = parsed;
+      } else {
+        rawItems = trimmed.split(/[→,]+/);
+      }
+    } catch {
+      rawItems = trimmed.split(/[→,]+/);
+    }
+  }
+
+  if (!rawItems) return null;
+
+  const cleaned = rawItems
+    .map((item) => String(item ?? '').replace(/→/g, '').trim().toUpperCase())
+    .filter(Boolean);
+
+  return cleaned.length > 0 ? cleaned : null;
 }
 
 export function normalizeDateOnlyString(value: unknown): string | null {
@@ -177,6 +321,7 @@ export function buildSiblingFreightQuotePayload(params: {
     voyage: dto.voyage ?? null,
     containerSize: dto.containerSize ?? null,
     routeId: dto.routeId || null,
+    routePath: normalizeRoutePath(dto.routePath) ?? null,
   };
 
   if (isUpdate) {

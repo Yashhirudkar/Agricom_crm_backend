@@ -6,9 +6,14 @@ import { ResourceAction } from '../models/resource-action.model';
 import { SystemAuditService } from './system-audit.service';
 import { Client } from '../../clients/models/client.model';
 import { ClientActionAccess } from '../../clients/models/client-action-access.model';
+import { TtlCache } from '../../common/utils/ttl-cache';
 
 @Injectable()
 export class MatrixBuilderService {
+  private ensurePromise: Promise<void> | null = null;
+  private registryEnsured = false;
+  private readonly registryCache = new TtlCache<any[]>(300_000, 10);
+
   constructor(
     @InjectModel(AppModuleModel)
     private readonly appModuleModel: typeof AppModuleModel,
@@ -23,27 +28,52 @@ export class MatrixBuilderService {
     private readonly systemAuditService: SystemAuditService,
   ) {}
 
+  private async ensureAllPermissionsOnce(): Promise<void> {
+    if (this.registryEnsured) return;
+    if (!this.ensurePromise) {
+      this.ensurePromise = Promise.all([
+        this.ensureStockManagementPermission(),
+        this.ensureDocumentsPermission(),
+        this.ensureFreightAllocationPermission(),
+        this.ensureSalesReportPermission(),
+        this.ensureConfirmedOrdersPermission(),
+        this.ensurePortMasterPermission(),
+        this.ensureShippingLinesPermission(),
+        this.ensureFinancialYearPermission(),
+      ])
+        .then(() => {
+          this.registryEnsured = true;
+        })
+        .catch((err) => {
+          this.ensurePromise = null;
+          throw err;
+        });
+    }
+    return this.ensurePromise;
+  }
+
   async getRegistry() {
-    await this.ensureStockManagementPermission();
-    await this.ensureDocumentsPermission();
-    await this.ensureFreightAllocationPermission();
-    await this.ensureSalesReportPermission();
-    await this.ensureConfirmedOrdersPermission();
-    await this.ensurePortMasterPermission();
-    await this.ensureShippingLinesPermission();
-    await this.ensureFinancialYearPermission();
+    const cached = this.registryCache.get('registry');
+    if (cached) return cached;
+
+    await this.ensureAllPermissionsOnce();
 
     const modules = await this.appModuleModel.findAll({
+      attributes: ['id', 'name'],
       order: [['name', 'ASC']],
       include: [
         {
           model: ModuleResource,
           as: 'resources',
+          attributes: ['id', 'name', 'module_id'],
+          separate: true,
           order: [['name', 'ASC']],
           include: [
             {
               model: ResourceAction,
               as: 'actions',
+              attributes: ['id', 'name', 'resource_id', 'sort_order'],
+              separate: true,
               order: [
                 ['sort_order', 'ASC'],
                 ['id', 'ASC'],
@@ -54,7 +84,7 @@ export class MatrixBuilderService {
       ],
     });
 
-    return modules
+    const result = modules
       .filter((mod) =>
         (mod.resources || []).some(
           (resource) => (resource.actions || []).length > 0,
@@ -76,6 +106,8 @@ export class MatrixBuilderService {
           .sort((a, b) => a.resource_name.localeCompare(b.resource_name)),
       }))
       .sort((a, b) => a.module_name.localeCompare(b.module_name));
+
+    return this.registryCache.set('registry', result);
   }
 
   async createModule(
@@ -88,6 +120,7 @@ export class MatrixBuilderService {
       sort_order: dto.sort_order || 0,
     });
 
+    this.registryCache.clear();
     await this.systemAuditService.logAction(userId, 'MATRIX_MODULE_CREATE', {
       module,
     });
@@ -110,6 +143,7 @@ export class MatrixBuilderService {
       sort_order: dto.sort_order || 0,
     });
 
+    this.registryCache.clear();
     await this.systemAuditService.logAction(userId, 'MATRIX_RESOURCE_CREATE', {
       resource,
     });
@@ -132,6 +166,7 @@ export class MatrixBuilderService {
       sort_order: dto.sort_order || 0,
     });
 
+    this.registryCache.clear();
     await this.systemAuditService.logAction(userId, 'MATRIX_ACTION_CREATE', {
       action,
     });
@@ -143,6 +178,7 @@ export class MatrixBuilderService {
     if (!module) throw new NotFoundException('Module not found');
 
     await module.destroy();
+    this.registryCache.clear();
     await this.systemAuditService.logAction(userId, 'MATRIX_MODULE_DELETE', {
       id,
       name: module.name,
@@ -679,6 +715,7 @@ export class MatrixBuilderService {
     if (!resource) throw new NotFoundException('Resource not found');
 
     await resource.destroy();
+    this.registryCache.clear();
     await this.systemAuditService.logAction(userId, 'MATRIX_RESOURCE_DELETE', {
       id,
       name: resource.name,
@@ -691,6 +728,7 @@ export class MatrixBuilderService {
     if (!action) throw new NotFoundException('Action not found');
 
     await action.destroy();
+    this.registryCache.clear();
     await this.systemAuditService.logAction(userId, 'MATRIX_ACTION_DELETE', {
       id,
       name: action.name,

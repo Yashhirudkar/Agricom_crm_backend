@@ -24,6 +24,8 @@ import { NotificationsModule } from '../notifications/notifications.module';
 import { StockModule } from '../stock/stock.module';
 import { LogisticsModule } from '../logistics/logistics.module';
 import { Attachment } from '../attachments/models/attachment.model';
+import { ExportInvoicesModule } from '../export-invoices/export-invoices.module';
+import { ProformaInvoicesModule } from '../proforma-invoices/proforma-invoices.module';
 
 @Module({
   imports: [
@@ -46,6 +48,8 @@ import { Attachment } from '../attachments/models/attachment.model';
     AttachmentsModule,
     forwardRef(() => PurchaseContractsModule),
     forwardRef(() => LogisticsModule),
+    ExportInvoicesModule,
+    ProformaInvoicesModule,
     NotificationsModule,
     StockModule,
   ],

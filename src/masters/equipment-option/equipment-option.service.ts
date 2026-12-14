@@ -2,6 +2,7 @@ import { Injectable, BadRequestException, OnModuleInit } from '@nestjs/common';
 import { InjectModel } from '@nestjs/sequelize';
 import { UniqueConstraintError } from 'sequelize';
 import { EquipmentOption } from './equipment-option.model';
+import { TtlCache } from '../../common/utils/ttl-cache';
 import { measureStartupStep } from '../../common/startup-timing';
 import {
   DEFAULT_TRUCK_CAPACITIES,
@@ -89,6 +90,8 @@ function optionKey(
 
 @Injectable()
 export class EquipmentOptionService implements OnModuleInit {
+  private readonly listCache = new TtlCache<EquipmentOption[]>(120_000, 100);
+
   constructor(
     @InjectModel(EquipmentOption)
     private readonly equipmentOptionModel: typeof EquipmentOption,
@@ -186,38 +189,41 @@ export class EquipmentOptionService implements OnModuleInit {
         }
       }
 
-      // Normalize any existing truck_capacity in freight_quotes table
+      // Batch-update any existing truck_capacity in freight_quotes table that differs from normalized value
       const [quotes]: any = await this.equipmentOptionModel.sequelize.query(
         `SELECT id, truck_capacity FROM freight_quotes WHERE truck_capacity IS NOT NULL AND truck_capacity != ''`,
         { transaction },
       );
       if (Array.isArray(quotes)) {
+        const updates: Array<{ id: number; norm: string }> = [];
         for (const q of quotes) {
           const raw = q.truck_capacity;
           const norm = normalizeTruckCapacity(raw);
           if (raw !== norm) {
-            await this.equipmentOptionModel.sequelize.query(
-              `UPDATE freight_quotes SET truck_capacity = :norm WHERE id = :id`,
-              { replacements: { norm, id: q.id }, transaction },
-            );
+            updates.push({ id: q.id, norm });
           }
         }
+        await Promise.all(
+          updates.map((u) =>
+            this.equipmentOptionModel.sequelize.query(
+              `UPDATE freight_quotes SET truck_capacity = :norm WHERE id = :id`,
+              { replacements: u, transaction },
+            ),
+          ),
+        );
       }
       // Ensure charge_date column exists in freight_quote_charges
-      await this.equipmentOptionModel.sequelize.query(
-        `
-        DO $$
-        BEGIN
-          IF NOT EXISTS (
-            SELECT 1 FROM information_schema.columns 
-            WHERE table_name = 'freight_quote_charges' AND column_name = 'charge_date'
-          ) THEN
-            ALTER TABLE freight_quote_charges ADD COLUMN charge_date DATE;
-          END IF;
-        END $$;
-      `,
+      const [colRows]: any = await this.equipmentOptionModel.sequelize.query(
+        `SELECT 1 FROM information_schema.columns WHERE table_name = 'freight_quote_charges' AND column_name = 'charge_date' LIMIT 1`,
         { transaction },
       );
+      if (!Array.isArray(colRows) || colRows.length === 0) {
+        await this.equipmentOptionModel.sequelize.query(
+          `ALTER TABLE freight_quote_charges ADD COLUMN IF NOT EXISTS charge_date DATE`,
+          { transaction },
+        );
+      }
+      this.listCache.clear();
     } catch (err) {
       // Best-effort cleanup during startup
       console.warn(
@@ -228,6 +234,11 @@ export class EquipmentOptionService implements OnModuleInit {
   }
 
   async findAll(category?: string, companyId?: number) {
+    const normalizedCategory = category?.trim().toUpperCase() || 'ALL';
+    const cacheKey = `${companyId ?? 'all'}:${normalizedCategory}`;
+    const cached = this.listCache.get(cacheKey);
+    if (cached) return cached;
+
     const where: any = { isActive: true };
     if (companyId) {
       where.companyId = companyId;
@@ -266,7 +277,7 @@ export class EquipmentOptionService implements OnModuleInit {
       });
     }
 
-    return deduplicatedList;
+    return this.listCache.set(cacheKey, deduplicatedList);
   }
 
   async create(dto: { category: string; value: string }, companyId?: number) {
@@ -319,13 +330,15 @@ export class EquipmentOptionService implements OnModuleInit {
       (typeof maxOrderRes === 'number' ? maxOrderRes : 0) + 1;
 
     try {
-      return await this.equipmentOptionModel.create({
+      const created = await this.equipmentOptionModel.create({
         category,
         value,
         displayOrder,
         isActive: true,
         companyId,
       });
+      this.listCache.clear();
+      return created;
     } catch (error) {
       if (!(error instanceof UniqueConstraintError)) {
         throw error;

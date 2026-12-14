@@ -16,6 +16,7 @@ export class AirportsService {
   private readonly logger = new Logger(AirportsService.name);
 
   private airportsByCountry = new Map<string, Airport[]>();
+  private allAirports: Airport[] = [];
   private airportsLoadPromise?: Promise<void>;
 
   private ensureAirportsLoaded(): Promise<void> {
@@ -108,6 +109,7 @@ export class AirportsService {
         this.airportsByCountry.set(iso_country, []);
       }
       this.airportsByCountry.get(iso_country).push(airport);
+      this.allAirports.push(airport);
       loadedCount++;
     }
 
@@ -125,28 +127,26 @@ export class AirportsService {
     limit: number = 5,
   ): Promise<Airport[]> {
     await this.ensureAirportsLoaded();
-    let pool: Airport[] = [];
+    const pool = countryCode
+      ? this.airportsByCountry.get(countryCode.toUpperCase()) || []
+      : this.allAirports;
 
-    // Filter by country if provided
-    if (countryCode) {
-      pool = this.airportsByCountry.get(countryCode.toUpperCase()) || [];
-    } else {
-      // Flatten all if no country provided (rare case, but supported)
-      for (const [, airports] of this.airportsByCountry) {
-        pool.push(...airports);
+    if (!query) {
+      return pool.slice(0, limit);
+    }
+
+    const q = query.toLowerCase();
+    const results: Airport[] = [];
+    for (let i = 0; i < pool.length; i++) {
+      const a = pool[i];
+      if (
+        a.name.toLowerCase().includes(q) ||
+        a.code.toLowerCase().includes(q)
+      ) {
+        results.push(a);
+        if (results.length >= limit) break;
       }
     }
-
-    // Filter by search query if provided
-    if (query) {
-      const q = query.toLowerCase();
-      pool = pool.filter(
-        (a) =>
-          a.name.toLowerCase().includes(q) || a.code.toLowerCase().includes(q),
-      );
-    }
-
-    // Return only the requested limit
-    return pool.slice(0, limit);
+    return results;
   }
 }

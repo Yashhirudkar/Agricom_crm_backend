@@ -76,15 +76,17 @@ export class TaskTemplateService {
         transaction,
       });
 
+      let newSeq: number;
       if (!sequence) {
+        newSeq = 1;
         sequence = await this.sequenceModel.create(
-          { clientId, modulePrefix: 'TASK', currentSequence: 0 },
+          { clientId, modulePrefix: 'TASK', currentSequence: 1 },
           { transaction },
         );
+      } else {
+        newSeq = sequence.currentSequence + 1;
+        await sequence.update({ currentSequence: newSeq }, { transaction });
       }
-
-      const newSeq = sequence.currentSequence + 1;
-      await sequence.update({ currentSequence: newSeq }, { transaction });
       const parentTaskCode = `TASK-${newSeq}`;
 
       // Create parent task from template
@@ -102,9 +104,8 @@ export class TaskTemplateService {
         transaction,
       );
 
-      // Create subtasks from template items
-      let subtaskIndex = 0;
-      for (const item of items) {
+      // Batch-create subtasks from template items
+      if (items.length > 0) {
         const getLetterSuffix = (num: number): string => {
           let temp = num;
           let suffix = '';
@@ -114,24 +115,22 @@ export class TaskTemplateService {
           }
           return suffix;
         };
-        const suffix = getLetterSuffix(subtaskIndex++);
-        const subtaskCode = `${parentTaskCode}-${suffix}`;
 
-        await this.taskRepo.create(
-          {
-            clientId,
-            title: item.title,
-            description: item.description ?? null,
-            parentTaskId: task.id,
-            estimatedMinutes: item.estimatedMinutes ?? null,
-            createdById: userId,
-            statusId: dto.statusId ?? null,
-            priorityId: dto.priorityId ?? null,
-            completionPercentage: 0,
-            taskCode: subtaskCode,
-          },
+        const subtaskPayloads = items.map((item, idx) => ({
+          clientId,
+          title: item.title,
+          description: item.description ?? null,
+          parentTaskId: task.id,
+          estimatedMinutes: item.estimatedMinutes ?? null,
+          createdById: userId,
+          statusId: dto.statusId ?? null,
+          priorityId: dto.priorityId ?? null,
+          completionPercentage: 0,
+          taskCode: `${parentTaskCode}-${getLetterSuffix(idx)}`,
+        }));
+        await this.taskModel.bulkCreate(subtaskPayloads as any[], {
           transaction,
-        );
+        });
       }
 
       await this.activityService.logEvent(

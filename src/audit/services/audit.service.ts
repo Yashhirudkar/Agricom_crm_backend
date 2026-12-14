@@ -123,6 +123,7 @@ export class AuditService {
   async getLogs(params: {
     clientId?: number | null;
     entityType?: string;
+    entityId?: number;
     action?: string;
     userId?: number;
   }): Promise<AuditLog[]> {
@@ -133,6 +134,9 @@ export class AuditService {
     }
     if (params.entityType) {
       where.entityType = params.entityType;
+    }
+    if (params.entityId !== undefined && params.entityId !== null) {
+      where.entityId = params.entityId;
     }
     if (params.action) {
       where.action = params.action;

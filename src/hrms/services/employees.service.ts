@@ -584,7 +584,7 @@ export class EmployeesService {
     return { message: 'Employee deleted successfully' };
   }
 
-  async getEmployees(companyId: number, query: any) {
+  async getEmployees(companyId: number | null, query: any) {
     const {
       search,
       status,
@@ -596,7 +596,8 @@ export class EmployeesService {
       sortOrder = 'ASC',
     } = query;
 
-    const whereClause: any = { companyId };
+    const whereClause: any = {};
+    if (companyId) whereClause.companyId = companyId;
     if (status) whereClause.status = status;
     if (departmentId) whereClause.departmentId = departmentId;
     if (designationId) whereClause.designationId = designationId;
@@ -652,6 +653,37 @@ export class EmployeesService {
       timeZone: 'Asia/Kolkata',
     }); // YYYY-MM-DD
     const [, currentMonth, currentDay] = todayStr.split('-');
+    const monthNum = Number(currentMonth);
+    const dayNum = Number(currentDay);
+
+    if (this.employeeModel.sequelize) {
+      return this.employeeModel.findAll({
+        where: {
+          companyId,
+          status: {
+            [Op.notIn]: [EmployeeStatus.TERMINATED, EmployeeStatus.RESIGNED],
+          },
+          dob: { [Op.ne]: null },
+          [Op.and]: [
+            this.employeeModel.sequelize.where(
+              this.employeeModel.sequelize.fn(
+                'EXTRACT',
+                this.employeeModel.sequelize.literal('MONTH FROM "dob"'),
+              ),
+              monthNum,
+            ),
+            this.employeeModel.sequelize.where(
+              this.employeeModel.sequelize.fn(
+                'EXTRACT',
+                this.employeeModel.sequelize.literal('DAY FROM "dob"'),
+              ),
+              dayNum,
+            ),
+          ],
+        },
+        attributes: ['id', 'firstName', 'lastName', 'email', 'dob', 'userId'],
+      });
+    }
 
     const employees = await this.employeeModel.findAll({
       where: {
@@ -674,9 +706,11 @@ export class EmployeesService {
     });
   }
 
-  async getEmployeeById(id: number, companyId: number): Promise<Employee> {
+  async getEmployeeById(id: number, companyId: number | null): Promise<Employee> {
+    const where: any = { id };
+    if (companyId) where.companyId = companyId;
     const employee = await this.employeeModel.findOne({
-      where: { id, companyId },
+      where,
       include: [
         { model: Department, attributes: ['id', 'name'] },
         { model: Designation, attributes: ['id', 'name'] },
@@ -691,13 +725,19 @@ export class EmployeesService {
           as: 'user',
           attributes: ['id', 'email', 'status', 'lastLogin'],
           include: [
-            { model: UserCompany, where: { companyId }, required: false },
+            {
+              model: UserCompany,
+              ...(companyId ? { where: { companyId } } : {}),
+              required: false,
+            },
           ],
         },
         {
           model: EmployeeLifecycleLog,
+          separate: true,
           attributes: [
             'id',
+            'employeeId',
             'oldStatus',
             'newStatus',
             'remarks',

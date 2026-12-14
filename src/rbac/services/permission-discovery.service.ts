@@ -12,6 +12,10 @@ import { ClientActionAccess } from '../../clients/models/client-action-access.mo
 import { ClientModuleAccess } from '../../clients/models/client-module-access.model';
 import { measureStartupStep } from '../../common/startup-timing';
 import { Op } from 'sequelize';
+import {
+  invalidateRbacPermissionsCache,
+  invalidateUserRbacCache,
+} from '../guards/permissions.guard';
 
 interface DiscoveredPermission {
   resourceName: string;
@@ -562,6 +566,8 @@ export class PermissionDiscoveryService implements OnApplicationBootstrap {
       }
 
       await transaction.commit();
+      invalidateRbacPermissionsCache();
+      invalidateUserRbacCache();
       this.logger.log(
         `Permission discovery and sync (v2) completed for ${discovered.length} permissions.`,
       );

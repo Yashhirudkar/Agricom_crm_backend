@@ -72,13 +72,7 @@ export class AttendanceCronService {
     const mutatedRecords: AttendanceRecord[] = [];
 
     try {
-      // Batch prefetch entities to prevent N+1 query cascades
-      const shifts = await this.shiftModel.findAll();
-      const shiftsMap = new Map(shifts.map((s) => [s.id, s]));
-
-      const policies = await this.policyModel.findAll();
-      const policiesMap = new Map(policies.map((p) => [p.companyId, p]));
-
+      // Batch prefetch entities concurrently to prevent N+1 query cascades
       const targetDateStrs: string[] = [];
       const targetDates: Date[] = [];
       for (let i = 1; i <= 3; i++) {
@@ -94,13 +88,53 @@ export class AttendanceCronService {
       const minDateStr = sortedStrs[0];
       const maxDateStr = sortedStrs[sortedStrs.length - 1];
 
-      const holidays = await this.holidayModel.findAll({
-        where: {
-          holidayDate: { [Op.in]: targetDateStrs },
-          isActive: true,
-        },
-        include: [HolidayCompany],
-      });
+      const [
+        shifts,
+        policies,
+        holidays,
+        leaves,
+        existingRecords,
+        activeEmployees,
+      ] = await Promise.all([
+        this.shiftModel.findAll(),
+        this.policyModel.findAll(),
+        this.holidayModel.findAll({
+          where: {
+            holidayDate: { [Op.in]: targetDateStrs },
+            isActive: true,
+          },
+          include: [HolidayCompany],
+        }),
+        this.leaveRequestModel.findAll({
+          where: {
+            status: LeaveRequestStatus.APPROVED,
+            fromDate: { [Op.lte]: maxDateStr },
+            toDate: { [Op.gte]: minDateStr },
+          },
+        }),
+        this.recordModel.findAll({
+          where: {
+            date: { [Op.in]: targetDateStrs },
+          },
+        }),
+        this.employeeModel.findAll({
+          where: {
+            status: {
+              [Op.in]: [
+                EmployeeStatus.ACTIVE,
+                EmployeeStatus.CONFIRMED,
+                EmployeeStatus.PROBATION,
+                EmployeeStatus.NOTICE_PERIOD,
+                EmployeeStatus.ONBOARDING,
+              ],
+            },
+          },
+          include: [Branch],
+        }),
+      ]);
+
+      const shiftsMap = new Map(shifts.map((s) => [s.id, s]));
+      const policiesMap = new Map(policies.map((p) => [p.companyId, p]));
 
       const holidaySet = new Set<string>();
       for (const h of holidays) {
@@ -109,14 +143,6 @@ export class AttendanceCronService {
           holidaySet.add(`${h.holidayDate}_${hc.companyId}`);
         }
       }
-
-      const leaves = await this.leaveRequestModel.findAll({
-        where: {
-          status: LeaveRequestStatus.APPROVED,
-          fromDate: { [Op.lte]: maxDateStr },
-          toDate: { [Op.gte]: minDateStr },
-        },
-      });
 
       const toDateOnlyStr = (val: any): string => {
         if (!val) return '';
@@ -133,31 +159,10 @@ export class AttendanceCronService {
         );
       };
 
-      const existingRecords = await this.recordModel.findAll({
-        where: {
-          date: { [Op.in]: targetDateStrs },
-        },
-      });
-
       const recordMap = new Map<string, AttendanceRecord>();
       for (const r of existingRecords) {
         recordMap.set(`${r.employeeId}_${r.date}`, r);
       }
-
-      const activeEmployees = await this.employeeModel.findAll({
-        where: {
-          status: {
-            [Op.in]: [
-              EmployeeStatus.ACTIVE,
-              EmployeeStatus.CONFIRMED,
-              EmployeeStatus.PROBATION,
-              EmployeeStatus.NOTICE_PERIOD,
-              EmployeeStatus.ONBOARDING,
-            ],
-          },
-        },
-        include: [Branch],
-      });
 
       for (const targetDate of targetDates) {
         const targetDateStr = targetDate.toLocaleDateString('en-CA', {

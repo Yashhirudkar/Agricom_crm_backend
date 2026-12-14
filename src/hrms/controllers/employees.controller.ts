@@ -38,7 +38,7 @@ import { extname } from 'path';
 @UseGuards(JwtAuthGuard, PermissionsGuard)
 @Controller('employees')
 export class EmployeesController {
-  constructor(private readonly employeesService: EmployeesService) {}
+  constructor(private readonly employeesService: EmployeesService) { }
 
   private getActor(req: any) {
     return {
@@ -64,8 +64,10 @@ export class EmployeesController {
   @Get()
   @RequirePermission('employees:read')
   getEmployees(@Query() query: GetEmployeesFilterDto, @Request() req) {
-    const companyId = req.user.companyId;
-    if (!companyId)
+    const isSuperAdmin =
+      req.user?.type === 'super_admin' || req.user?.isInternalAI === true;
+    const companyId = req.user.companyId ?? null;
+    if (!companyId && !isSuperAdmin)
       throw new BadRequestException('Company context is required');
     return this.employeesService.getEmployees(companyId, query);
   }
@@ -108,8 +110,10 @@ export class EmployeesController {
   @Get(':id')
   @RequirePermission('employees:read')
   async getEmployeeById(@Param('id', ParseIntPipe) id: number, @Request() req) {
-    const companyId = req.user.companyId;
-    if (!companyId)
+    const isSuperAdmin =
+      req.user?.type === 'super_admin' || req.user?.isInternalAI === true;
+    const companyId = req.user.companyId ?? null;
+    if (!companyId && !isSuperAdmin)
       throw new BadRequestException('Company context is required');
 
     return this.employeesService.getEmployeeById(id, companyId);

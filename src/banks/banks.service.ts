@@ -83,11 +83,13 @@ export class BanksService {
         {
           model: NostroBank,
           as: 'nostroAccounts',
+          separate: true,
           attributes: ['id', 'currency', 'bankName', 'accountName', 'accountNumber', 'swiftCode', 'bankAddress', 'status'],
         },
         {
           model: CurrencyAccount,
           as: 'currencyAccounts',
+          separate: true,
           attributes: ['id', 'currency', 'accountName', 'accountNumber', 'swiftCode', 'iban', 'branchName', 'address', 'status', 'remarks'],
         },
       ],
@@ -116,11 +118,13 @@ export class BanksService {
         {
           model: NostroBank,
           as: 'nostroAccounts',
+          separate: true,
           order: [['currency', 'ASC']],
         },
         {
           model: CurrencyAccount,
           as: 'currencyAccounts',
+          separate: true,
           order: [['currency', 'ASC']],
         },
       ],
@@ -171,12 +175,14 @@ export class BanksService {
     }
 
     // Cascade delete linked Nostro and Currency accounts explicitly
-    await this.nostroBankModel.destroy({
-      where: { domesticBankId: id },
-    });
-    await this.currencyAccountModel.destroy({
-      where: { domesticBankId: id },
-    });
+    await Promise.all([
+      this.nostroBankModel.destroy({
+        where: { domesticBankId: id },
+      }),
+      this.currencyAccountModel.destroy({
+        where: { domesticBankId: id },
+      }),
+    ]);
 
     await bank.destroy();
     return { success: true, message: 'Domestic bank and linked accounts deleted successfully' };
@@ -185,12 +191,13 @@ export class BanksService {
   // ─── Nostro Banks ──────────────────────────────────────────────────────────
 
   async createNostro(dto: CreateNostroBankDto): Promise<NostroBank> {
-    const company = await this.companyModel.findByPk(dto.companyId);
+    const [company, domesticBank] = await Promise.all([
+      this.companyModel.findByPk(dto.companyId, { attributes: ['id'] }),
+      this.domesticBankModel.findByPk(dto.domesticBankId, { attributes: ['id'] }),
+    ]);
     if (!company) {
       throw new NotFoundException(`Company with ID ${dto.companyId} not found`);
     }
-
-    const domesticBank = await this.domesticBankModel.findByPk(dto.domesticBankId);
     if (!domesticBank) {
       throw new BadRequestException(`Parent Domestic Bank with ID ${dto.domesticBankId} does not exist`);
     }
@@ -276,18 +283,19 @@ export class BanksService {
   async updateNostro(id: number, dto: UpdateNostroBankDto): Promise<NostroBank> {
     const bank = await this.findOneNostro(id);
 
-    if (dto.domesticBankId && dto.domesticBankId !== bank.domesticBankId) {
-      const domesticBank = await this.domesticBankModel.findByPk(dto.domesticBankId);
-      if (!domesticBank) {
-        throw new BadRequestException(`Parent Domestic Bank with ID ${dto.domesticBankId} does not exist`);
-      }
+    const [domesticBank, company] = await Promise.all([
+      dto.domesticBankId && dto.domesticBankId !== bank.domesticBankId
+        ? this.domesticBankModel.findByPk(dto.domesticBankId, { attributes: ['id'] })
+        : Promise.resolve(true),
+      dto.companyId && dto.companyId !== bank.companyId
+        ? this.companyModel.findByPk(dto.companyId, { attributes: ['id'] })
+        : Promise.resolve(true),
+    ]);
+    if (!domesticBank) {
+      throw new BadRequestException(`Parent Domestic Bank with ID ${dto.domesticBankId} does not exist`);
     }
-
-    if (dto.companyId && dto.companyId !== bank.companyId) {
-      const company = await this.companyModel.findByPk(dto.companyId);
-      if (!company) {
-        throw new NotFoundException(`Company with ID ${dto.companyId} not found`);
-      }
+    if (!company) {
+      throw new NotFoundException(`Company with ID ${dto.companyId} not found`);
     }
 
     await bank.update({
@@ -462,6 +470,138 @@ export class BanksService {
     return null;
   }
 
+  private buildNostroOption(n: NostroBank): BankOptionResponse {
+    const domestic = n.domesticBank;
+    const beneficiaryName =
+      domestic?.company?.legalName ||
+      domestic?.company?.name ||
+      n.company?.legalName ||
+      n.company?.name ||
+      'AGRICOM IMPEX';
+
+    const formattedText = formatBankDetails({
+      currency: n.currency,
+      beneficiaryName,
+      domesticBank: {
+        bankName: domestic.bankName,
+        accountNumber: domestic.accountNumber,
+        swiftCode: domestic.swiftCode,
+        bankAddress: domestic.bankAddress,
+      },
+      nostroBank: {
+        bankName: n.bankName,
+        accountName: n.accountName,
+        accountNumber: n.accountNumber,
+        swiftCode: n.swiftCode,
+        bankAddress: n.bankAddress,
+      },
+    });
+
+    return {
+      key: `NOSTRO_${n.currency}_${n.id}`,
+      name: `${n.bankName} (${n.currency} Nostro) via ${domestic.bankName}`,
+      currency: n.currency,
+      details: {
+        bankName: domestic.bankName,
+        accountName: beneficiaryName,
+        accountNumber: domestic.accountNumber,
+        swiftCode: domestic.swiftCode,
+        branch: domestic.bankAddress,
+        currency: n.currency,
+        additionalDetails: formattedText,
+        formattedText,
+        nostroBankName: n.bankName,
+        nostroAccountName: n.accountName,
+        nostroAccountNumber: n.accountNumber,
+        nostroSwiftCode: n.swiftCode,
+        nostroBankAddress: n.bankAddress,
+        domesticBankName: domestic.bankName,
+        domesticAccountNumber: domestic.accountNumber,
+        domesticSwiftCode: domestic.swiftCode,
+        domesticBankAddress: domestic.bankAddress,
+        beneficiaryName,
+      },
+    };
+  }
+
+  private buildDomesticOption(d: DomesticBank): BankOptionResponse {
+    const beneficiaryName = d.company?.legalName || d.company?.name || 'AGRICOM IMPEX';
+    const formattedText = formatBankDetails({
+      currency: d.currency || 'INR',
+      beneficiaryName,
+      domesticBank: {
+        bankName: d.bankName,
+        accountNumber: d.accountNumber,
+        swiftCode: d.swiftCode,
+        bankAddress: d.bankAddress,
+      },
+    });
+
+    return {
+      key: `DOMESTIC_${d.currency || 'INR'}_${d.id}`,
+      name: `${d.bankName} (${d.currency || 'INR'} Domestic Account)`,
+      currency: d.currency || 'INR',
+      details: {
+        bankName: d.bankName,
+        accountName: beneficiaryName,
+        accountNumber: d.accountNumber,
+        swiftCode: d.swiftCode,
+        branch: d.bankAddress,
+        currency: d.currency || 'INR',
+        additionalDetails: formattedText,
+        formattedText,
+        domesticBankName: d.bankName,
+        domesticAccountNumber: d.accountNumber,
+        domesticSwiftCode: d.swiftCode,
+        domesticBankAddress: d.bankAddress,
+        beneficiaryName,
+      },
+    };
+  }
+
+  /**
+   * Direct single-row lookup by BankOption key (NOSTRO_<CURR>_<ID> or DOMESTIC_<CURR>_<ID>).
+   */
+  async getBankOptionByKey(key: string, companyId?: number): Promise<BankOptionResponse | null> {
+    if (!key) return null;
+    const match = /^(NOSTRO|DOMESTIC)_([A-Z0-9]+)_(\d+)$/i.exec(key.trim());
+    if (match) {
+      const kind = match[1].toUpperCase();
+      const id = Number(match[3]);
+      if (Number.isSafeInteger(id) && id > 0) {
+        if (kind === 'NOSTRO') {
+          const where: any = { id, status: 'Active' };
+          if (companyId) where.companyId = companyId;
+          const n = await this.nostroBankModel.findOne({
+            where,
+            include: [
+              { model: Company, attributes: ['id', 'name', 'legalName'] },
+              { model: DomesticBank, as: 'domesticBank', where: { status: 'Active' } },
+            ],
+          });
+          if (n && n.domesticBank) {
+            const option = this.buildNostroOption(n);
+            if (option.key.toLowerCase() === key.toLowerCase()) return option;
+          }
+        } else {
+          const where: any = { id, status: 'Active' };
+          if (companyId) where.companyId = companyId;
+          const d = await this.domesticBankModel.findOne({
+            where,
+            include: [{ model: Company, attributes: ['id', 'name', 'legalName'] }],
+          });
+          if (d) {
+            const option = this.buildDomesticOption(d);
+            if (option.key.toLowerCase() === key.toLowerCase()) return option;
+          }
+        }
+      }
+    }
+
+    const all = await this.getBankOptions(undefined, companyId);
+    return all.find((b) => b.key.toLowerCase() === key.toLowerCase()) || null;
+  }
+
   /**
    * Returns list of BankOption matching IBankDetailsProvider contract
    */
@@ -478,109 +618,34 @@ export class BanksService {
       nostroWhere.companyId = companyId;
     }
 
-    const nostros = await this.nostroBankModel.findAll({
-      where: nostroWhere,
-      include: [
-        { model: Company, attributes: ['id', 'name', 'legalName'] },
-        { model: DomesticBank, as: 'domesticBank', where: { status: 'Active' } },
-      ],
-      order: [['currency', 'ASC'], ['id', 'ASC']],
-    });
+    const fetchDomestic = !curr || curr === 'INR';
+    const domWhere: any = { status: 'Active' };
+    if (companyId) domWhere.companyId = companyId;
+
+    const [nostros, domesticBanks] = await Promise.all([
+      this.nostroBankModel.findAll({
+        where: nostroWhere,
+        include: [
+          { model: Company, attributes: ['id', 'name', 'legalName'] },
+          { model: DomesticBank, as: 'domesticBank', where: { status: 'Active' } },
+        ],
+        order: [['currency', 'ASC'], ['id', 'ASC']],
+      }),
+      fetchDomestic
+        ? this.domesticBankModel.findAll({
+            where: domWhere,
+            include: [{ model: Company, attributes: ['id', 'name', 'legalName'] }],
+            order: [['id', 'ASC']],
+          })
+        : Promise.resolve([]),
+    ]);
 
     for (const n of nostros) {
-      const domestic = n.domesticBank;
-      const beneficiaryName = domestic?.company?.legalName || domestic?.company?.name || n.company?.legalName || n.company?.name || 'AGRICOM IMPEX';
-
-      const formattedText = formatBankDetails({
-        currency: n.currency,
-        beneficiaryName,
-        domesticBank: {
-          bankName: domestic.bankName,
-          accountNumber: domestic.accountNumber,
-          swiftCode: domestic.swiftCode,
-          bankAddress: domestic.bankAddress,
-        },
-        nostroBank: {
-          bankName: n.bankName,
-          accountName: n.accountName,
-          accountNumber: n.accountNumber,
-          swiftCode: n.swiftCode,
-          bankAddress: n.bankAddress,
-        },
-      });
-
-      options.push({
-        key: `NOSTRO_${n.currency}_${n.id}`,
-        name: `${n.bankName} (${n.currency} Nostro) via ${domestic.bankName}`,
-        currency: n.currency,
-        details: {
-          bankName: domestic.bankName,
-          accountName: beneficiaryName,
-          accountNumber: domestic.accountNumber,
-          swiftCode: domestic.swiftCode,
-          branch: domestic.bankAddress,
-          currency: n.currency,
-          additionalDetails: formattedText,
-          formattedText,
-          nostroBankName: n.bankName,
-          nostroAccountName: n.accountName,
-          nostroAccountNumber: n.accountNumber,
-          nostroSwiftCode: n.swiftCode,
-          nostroBankAddress: n.bankAddress,
-          domesticBankName: domestic.bankName,
-          domesticAccountNumber: domestic.accountNumber,
-          domesticSwiftCode: domestic.swiftCode,
-          domesticBankAddress: domestic.bankAddress,
-          beneficiaryName,
-        },
-      });
+      options.push(this.buildNostroOption(n));
     }
 
-    // Query active Domestic banks strictly for INR or when currency is not specified
-    if (!curr || curr === 'INR') {
-      const domWhere: any = { status: 'Active' };
-      if (companyId) domWhere.companyId = companyId;
-
-      const domesticBanks = await this.domesticBankModel.findAll({
-        where: domWhere,
-        include: [{ model: Company, attributes: ['id', 'name', 'legalName'] }],
-        order: [['id', 'ASC']],
-      });
-
-      for (const d of domesticBanks) {
-        const beneficiaryName = d.company?.legalName || d.company?.name || 'AGRICOM IMPEX';
-        const formattedText = formatBankDetails({
-          currency: d.currency || 'INR',
-          beneficiaryName,
-          domesticBank: {
-            bankName: d.bankName,
-            accountNumber: d.accountNumber,
-            swiftCode: d.swiftCode,
-            bankAddress: d.bankAddress,
-          },
-        });
-
-        options.push({
-          key: `DOMESTIC_${d.currency || 'INR'}_${d.id}`,
-          name: `${d.bankName} (${d.currency || 'INR'} Domestic Account)`,
-          currency: d.currency || 'INR',
-          details: {
-            bankName: d.bankName,
-            accountName: beneficiaryName,
-            accountNumber: d.accountNumber,
-            swiftCode: d.swiftCode,
-            branch: d.bankAddress,
-            currency: d.currency || 'INR',
-            additionalDetails: formattedText,
-            formattedText,
-            domesticBankName: d.bankName,
-            domesticAccountNumber: d.accountNumber,
-            domesticSwiftCode: d.swiftCode,
-            domesticBankAddress: d.bankAddress,
-            beneficiaryName,
-          },
-        });
-      }
+    for (const d of domesticBanks) {
+      options.push(this.buildDomesticOption(d));
     }
 
     return options;

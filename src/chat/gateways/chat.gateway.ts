@@ -618,7 +618,7 @@ export class ChatGateway
     if (!isAllowed) return;
 
     // Check typing visibility
-    const conversation = await this.conversationService.getConversationById(
+    const conversation = await this.conversationService.getTypingVisibility(
       data.conversationId,
       companyId,
     );

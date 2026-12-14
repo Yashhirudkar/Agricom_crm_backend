@@ -443,14 +443,15 @@ export class TasksService {
       }
 
       // Validate status/priority if provided
+      let validatedStatus: TaskStatus | null = null;
       if (dto.statusId && dto.statusId !== oldTask.statusId) {
-        const status = await this.statusModel.findOne({
+        validatedStatus = await this.statusModel.findOne({
           where: {
             id: dto.statusId,
             [Op.or]: [{ clientId, companyId }, { clientId: null }],
           },
         });
-        if (!status) throw new NotFoundException('Status not found');
+        if (!validatedStatus) throw new NotFoundException('Status not found');
       }
 
       if (dto.ownerId && dto.ownerId !== oldTask.ownerId) {
@@ -529,10 +530,25 @@ export class TasksService {
 
       const targetStatusId =
         dto.statusId !== undefined ? dto.statusId : oldTask.statusId;
-      if (targetStatusId) {
+      if (validatedStatus) {
+        const notificationTitle = validatedStatus.isCompleted
+          ? 'Task Completed'
+          : 'Task Updated';
+        this.triggerTaskNotification(
+          id,
+          clientId,
+          notificationTitle,
+          userId,
+        ).catch((err) => {
+          console.error(
+            `Failed to trigger task updated notification: ${err.message}`,
+          );
+        });
+      } else if (targetStatusId) {
         this.statusModel
           .findOne({
             where: { id: targetStatusId, clientId },
+            attributes: ['id', 'isCompleted'],
           })
           .then((statusObj) => {
             const isCompleted = statusObj?.isCompleted || false;
@@ -571,9 +587,12 @@ export class TasksService {
       // ── CASCADE: If parent task is now completed, cascade to all subtasks ──
       // Only run if this is a parent task (parentTaskId IS NULL) and status changed
       if (dto.statusId) {
-        const updatedStatus = await this.statusModel.findOne({
-          where: { id: dto.statusId, clientId },
-        });
+        const updatedStatus =
+          validatedStatus ||
+          (await this.statusModel.findOne({
+            where: { id: dto.statusId, clientId },
+            attributes: ['id', 'isCompleted'],
+          }));
         const isParentTask = !oldTask.parentTaskId; // Only cascade from true parent tasks
         if (updatedStatus?.isCompleted && isParentTask) {
           await this.subtaskService.cascadeStatusToSubtasks(
@@ -933,15 +952,13 @@ export class TasksService {
         },
       );
 
-      for (const id of matchedIds) {
-        await this.activityService.logEvent(
-          id,
-          clientId,
-          userId,
-          isArchived ? 'archived' : 'unarchived',
-          transaction,
-        );
-      }
+      await this.activityService.logBulkEvents(
+        matchedIds,
+        clientId,
+        userId,
+        isArchived ? 'archived' : 'unarchived',
+        transaction,
+      );
 
       await transaction.commit();
       return { success: true, count: matchedIds.length };
@@ -999,15 +1016,13 @@ export class TasksService {
         },
       );
 
-      for (const id of matchedIds) {
-        await this.activityService.logEvent(
-          id,
-          clientId,
-          userId,
-          'status_changed',
-          transaction,
-        );
-      }
+      await this.activityService.logBulkEvents(
+        matchedIds,
+        clientId,
+        userId,
+        'status_changed',
+        transaction,
+      );
 
       await transaction.commit();
       return { success: true, count: matchedIds.length };
@@ -1045,15 +1060,13 @@ export class TasksService {
         transaction,
       });
 
-      for (const id of matchedIds) {
-        await this.activityService.logEvent(
-          id,
-          clientId,
-          userId,
-          'deleted',
-          transaction,
-        );
-      }
+      await this.activityService.logBulkEvents(
+        matchedIds,
+        clientId,
+        userId,
+        'deleted',
+        transaction,
+      );
 
       await transaction.commit();
 

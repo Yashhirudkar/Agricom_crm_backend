@@ -856,7 +856,7 @@ describe('LogisticsService - Purchase Contracts Queue & Tab Routing', () => {
     await service.updateStatus(9, { status: 'Transport Assigned' }, { userId: 1 });
 
     expect(shipment.update).toHaveBeenCalledWith(
-      { logisticsId: 9, freightAllocationStatus: 'Yes' },
+      { logisticsId: 9, selectedFreightId: 501, freightAllocationStatus: 'Yes' },
       { transaction },
     );
   });
@@ -1074,6 +1074,7 @@ describe('LogisticsService - Purchase Contracts Queue & Tab Routing', () => {
           wagonType: 'Covered Wagon',
           wagonCapacity: '60 MT',
           vehicleType: 'Covered Wagon',
+          routePath: ['KZ', 'RU', 'BY', 'PL'],
           transitDays: 5,
           validityDate: '2026-06-20',
           paymentTermId: 4,
@@ -1093,6 +1094,7 @@ describe('LogisticsService - Purchase Contracts Queue & Tab Routing', () => {
 
       expect(createdQuotes[1].wagonType).toBe('Covered Wagon');
       expect(createdQuotes[1].wagonCapacity).toBe('60 MT');
+      expect(createdQuotes[1].routePath).toEqual(['KZ', 'RU', 'BY', 'PL']);
       expect(createdQuotes[1].freightAmount).toBe(1500);
       expect(createdQuotes[1].remarks).toBe('Rail rate per rake');
       expect(createdQuotes[1].paymentTermId).toBe(4);
@@ -1919,6 +1921,167 @@ describe('LogisticsService - Purchase Contracts Queue & Tab Routing', () => {
       expect(shipmentRecord.selectedFreightId).toBe(qDirect.id);
       expect(shipmentRecord.freight).toBe(950);
       expect(logisticsRecord.selectedFreightId).toBe(qDirect.id);
+    });
+  });
+
+  describe('Wagon / Rail Freight Workspace & Mode Resolution', () => {
+    it('creates standalone Purchase Contract logistics with transportMode=Rail when Sales Contract is Rail Freight / Wagon', async () => {
+      const createdPayloads: any[] = [];
+      const createdLogistics = {
+        id: 77,
+        logisticsNumber: 'LOG/2026/000077',
+        transportMode: 'Rail',
+        quotes: [],
+        setDataValue: jest.fn(),
+      };
+      const logisticsModel = {
+        findOne: jest.fn().mockResolvedValue(null),
+        create: jest.fn((payload: any) => {
+          createdPayloads.push(payload);
+          return Promise.resolve(createdLogistics);
+        }),
+      };
+      const shipmentRecord = {
+        id: 301,
+        shipmentNo: 1,
+        shipmentReference: 'SHP-301',
+        quantity: 240,
+        noOfContainers: 4,
+        status: 'Scheduled',
+        salesContractId: 60,
+        salesContract: {
+          id: 60,
+          contractNumber: 'SC-RAIL-60',
+          originTransportMode: 'Rail Freight / Wagon',
+          shipmentType: { code: 'CIF' },
+          toJSON() {
+            return {
+              id: 60,
+              contractNumber: 'SC-RAIL-60',
+              originTransportMode: 'Rail Freight / Wagon',
+            };
+          },
+        },
+      };
+
+      const localService = new LogisticsService(
+        logisticsModel as any,
+        { findAll: jest.fn().mockResolvedValue([]) } as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        { findAll: jest.fn().mockResolvedValue([]) } as any,
+        {} as any,
+        {} as any,
+        { findByPk: jest.fn().mockResolvedValue(shipmentRecord) } as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {
+          models: {
+            ShipmentType: {},
+            PurchaseContract: {
+              findOne: jest.fn().mockResolvedValue({
+                id: 501,
+                contract_number: 'PC-501',
+                status: 'Confirmed',
+                quantity: 240,
+                placeOfLoading: 'Kota Junction',
+                loadingCountry: 'India',
+                delivery_place: 'Mundra',
+                salesContract: shipmentRecord.salesContract,
+              }),
+            },
+          },
+          query: jest.fn((sql: string) => {
+            if (sql.includes("nextval('logistics_no_seq')")) {
+              return Promise.resolve([{ nextval: '77' }]);
+            }
+            return Promise.resolve([]);
+          }),
+        } as any,
+        {} as any,
+        {
+          evaluate: jest.fn().mockResolvedValue({
+            freightRequired: true,
+            cargoReady: true,
+            freightReady: false,
+            freightAllocationStatus: 'No',
+          }),
+        } as any,
+      );
+
+      const res = await localService.getDetails('pc_501', 1, 301);
+
+      expect(createdPayloads).toHaveLength(1);
+      expect(createdPayloads[0].transportMode).toBe('Rail');
+      expect(res.logistics.transportMode).toBe('Rail');
+      expect(res.salesContract?.originTransportMode).toBe('Rail Freight / Wagon');
+    });
+
+    it('heals stale Road transportMode to Rail when Sales Contract specifies Rail Freight / Wagon and no conflicting Road/Sea quotes exist', async () => {
+      const existingLogistics: any = {
+        id: 88,
+        transportMode: 'Road',
+        isViewed: true,
+        quotes: [],
+        setDataValue: jest.fn(),
+        update: jest.fn(function (vals: any) {
+          Object.assign(this, vals);
+          return Promise.resolve(this);
+        }),
+      };
+      const salesContract = {
+        id: 61,
+        contractNumber: 'SC-RAIL-61',
+        originTransportMode: 'rail',
+        toJSON: () => ({
+          id: 61,
+          contractNumber: 'SC-RAIL-61',
+          originTransportMode: 'rail',
+        }),
+      };
+      const enquiry = {
+        id: '00000000-0000-0000-0000-000000000061',
+        businessTransactionId: 901,
+        shipmentMode: 'ROAD',
+        transportDetails: [],
+        setDataValue: jest.fn(),
+      };
+      const localService = new LogisticsService(
+        { findOne: jest.fn().mockResolvedValue(existingLogistics) } as any,
+        { findAll: jest.fn().mockResolvedValue([]) } as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        { findAll: jest.fn().mockResolvedValue([]) } as any,
+        { findOne: jest.fn().mockResolvedValue(enquiry) } as any,
+        { findOne: jest.fn().mockResolvedValue(salesContract) } as any,
+        {
+          findOne: jest.fn().mockResolvedValue(null),
+          findAll: jest.fn().mockResolvedValue([]),
+        } as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {
+          models: { TransportDetail: {} },
+          query: jest.fn().mockResolvedValue([]),
+        } as any,
+        {} as any,
+        {} as any,
+      );
+
+      const res = await localService.getDetails(enquiry.id, 1);
+
+      expect(existingLogistics.update).toHaveBeenCalledWith({
+        transportMode: 'Rail',
+      });
+      expect(res.logistics.transportMode).toBe('Rail');
     });
   });
 });

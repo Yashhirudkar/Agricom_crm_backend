@@ -115,6 +115,7 @@ export class PurchaseContractQueryService {
             {
               model: SalesContractItem,
               as: 'items',
+              separate: true,
               attributes: ['id', 'quantity'],
               include: [
                 { model: Product, as: 'product', attributes: ['id', 'name'] },
@@ -130,6 +131,7 @@ export class PurchaseContractQueryService {
         {
           model: PurchaseContractItem,
           as: 'items',
+          separate: true,
           attributes: ['id', 'quantity', 'productName', 'packing'],
           include: [
             { model: Product, as: 'product', attributes: ['id', 'name'] },
@@ -151,53 +153,74 @@ export class PurchaseContractQueryService {
           : [[sortBy, sortOrder]],
     });
 
-    // Attach derived contract number, shipment count, and aggregated financials
-    const data = await Promise.all(
-      rows.map(async (pc) => {
-        const json: any = pc.toJSON();
-        json.businessReference =
-          json.businessTransaction?.businessReference ?? null;
-        json.contractNumber =
-          pc.contractNumber ||
-          (pc.salesContract
-            ? `PC-${pc.salesContract.contractNumber}`
-            : `PC-${pc.id}`);
-        json.shipmentCount = await this.shipmentLinkModel.count({
-          where: { purchaseContractId: pc.id },
+    // Batch shipment counts, total containers, and purchase value in 1 SQL query
+    const pcIds = rows.map((pc) => pc.id).filter((id) => Number(id) > 0);
+    const aggMap = new Map<
+      number,
+      {
+        shipmentCount: number;
+        totalContainers: number;
+        totalPurchaseValue: number;
+      }
+    >();
+
+    if (pcIds.length > 0) {
+      const aggRows: any[] = await this.sequelize.query(
+        `SELECT
+           pcs.purchase_contract_id,
+           COUNT(pcs.id) AS shipment_count,
+           COALESCE(SUM(scs.no_of_containers)
+             FILTER (WHERE scs.status != 'Cancelled'), 0) AS total_containers,
+           COALESCE(SUM(scs.quantity * scs.purchase_rate)
+             FILTER (WHERE scs.status != 'Cancelled' AND scs.purchase_rate IS NOT NULL), 0) AS total_purchase_value
+         FROM purchase_contract_shipments pcs
+         LEFT JOIN sales_contract_shipments scs ON scs.id = pcs.shipment_id
+         WHERE pcs.purchase_contract_id IN (:pcIds)
+         GROUP BY pcs.purchase_contract_id`,
+        { replacements: { pcIds }, type: QueryTypes.SELECT },
+      );
+      for (const row of aggRows || []) {
+        aggMap.set(Number(row.purchase_contract_id), {
+          shipmentCount: Number(row.shipment_count || 0),
+          totalContainers: Number(row.total_containers || 0),
+          totalPurchaseValue: parseFloat(
+            parseFloat(row.total_purchase_value || 0).toFixed(2),
+          ),
         });
+      }
+    }
 
-        // Product names
-        const scItems: any[] = json.salesContract?.items || json.items || [];
-        const productNames = scItems
-          .map((it: any) => it.product?.name || it.productName)
-          .filter(Boolean);
-        json.productNames = [...new Set(productNames)];
+    const data = rows.map((pc) => {
+      const json: any = pc.toJSON();
+      json.businessReference =
+        json.businessTransaction?.businessReference ?? null;
+      json.contractNumber =
+        pc.contractNumber ||
+        (pc.salesContract
+          ? `PC-${pc.salesContract.contractNumber}`
+          : `PC-${pc.id}`);
 
-        // Packing
-        const packings = scItems
-          .map((it: any) => it.packingType?.name || it.packing)
-          .filter(Boolean);
-        json.packings = [...new Set(packings)];
+      const agg = aggMap.get(pc.id);
+      json.shipmentCount = agg ? agg.shipmentCount : 0;
 
-        // Total containers & purchase value from linked shipments
-        const [agg]: any[] = await this.sequelize.query(
-          `SELECT
-             COALESCE(SUM(scs.no_of_containers), 0)                                            AS total_containers,
-             COALESCE(SUM(scs.quantity * scs.purchase_rate)
-               FILTER (WHERE scs.purchase_rate IS NOT NULL), 0)                                AS total_purchase_value
-           FROM purchase_contract_shipments pcs
-           JOIN sales_contract_shipments scs ON scs.id = pcs.shipment_id
-           WHERE pcs.purchase_contract_id = :id AND scs.status != 'Cancelled'`,
-          { replacements: { id: pc.id }, type: QueryTypes.SELECT },
-        );
-        json.totalContainers = Number(agg.total_containers);
-        json.totalPurchaseValue = parseFloat(
-          parseFloat(agg.total_purchase_value).toFixed(2),
-        );
+      // Product names
+      const scItems: any[] = json.salesContract?.items || json.items || [];
+      const productNames = scItems
+        .map((it: any) => it.product?.name || it.productName)
+        .filter(Boolean);
+      json.productNames = [...new Set(productNames)];
 
-        return json;
-      }),
-    );
+      // Packing
+      const packings = scItems
+        .map((it: any) => it.packingType?.name || it.packing)
+        .filter(Boolean);
+      json.packings = [...new Set(packings)];
+
+      json.totalContainers = agg ? agg.totalContainers : 0;
+      json.totalPurchaseValue = agg ? agg.totalPurchaseValue : 0;
+
+      return json;
+    });
 
     return {
       data,
@@ -229,6 +252,7 @@ export class PurchaseContractQueryService {
         {
           model: PurchaseContractItem,
           as: 'items',
+          separate: true,
           include: [
             { model: Product, as: 'product', attributes: ['id', 'name'] },
           ],
@@ -243,10 +267,11 @@ export class PurchaseContractQueryService {
             { model: Partner, as: 'broker' },
             { model: ShipmentType, as: 'shipmentType' },
             { model: PaymentTerm, as: 'paymentTerm' },
-            { model: SalesContractShipment, as: 'shipments' },
+            { model: SalesContractShipment, as: 'shipments', separate: true },
             {
               model: SalesContractItem,
               as: 'items',
+              separate: true,
               include: [
                 { model: Product, as: 'product', attributes: ['id', 'name'] },
                 { model: BagType, as: 'bagType' },
@@ -259,6 +284,7 @@ export class PurchaseContractQueryService {
         {
           model: PurchaseContractRequiredDocument,
           as: 'requiredDocuments',
+          separate: true,
           include: [
             {
               model: TradeDocument,
@@ -289,8 +315,45 @@ export class PurchaseContractQueryService {
     if (!json.terms || json.terms.length === 0) {
       json.terms = pc.salesContract?.terms || [];
     }
-    json.health = await this.computeHealthScore(id);
-    json.allocationSummary = await this.computeAllocationSummary(id);
+    const [health, allocationSummary, activePcs, attachmentLinks] =
+      await Promise.all([
+        this.computeHealthScore(id, pc.requiredDocuments || []),
+        this.computeAllocationSummary(id),
+        pc.salesContractId
+          ? this.model.findAll({
+              where: {
+                salesContractId: pc.salesContractId,
+                status: { [Op.notIn]: ['Cancelled', 'Rejected'] },
+              },
+              include: [
+                {
+                  model: PurchaseContractItem,
+                  as: 'items',
+                  separate: true,
+                  attributes: ['id', 'purchaseContractId', 'quantity'],
+                },
+              ],
+              attributes: ['id', 'contractNumber', 'quantity', 'status'],
+              order: [['id', 'ASC']],
+            })
+          : Promise.resolve([]),
+        this.attachmentLinkModel
+          .findAll({
+            where: { purchaseContractId: id },
+            include: [
+              {
+                model: Attachment,
+                as: 'attachment',
+                attributes: ['id', 'originalName', 'mimeType', 'fileSize'],
+              },
+            ],
+            order: [['createdAt', 'DESC']],
+          })
+          .catch(() => []),
+      ]);
+
+    json.health = health;
+    json.allocationSummary = allocationSummary;
     const scItems = pc.salesContract?.items || [];
     const scShipments = pc.salesContract?.shipments || [];
     json.qtyPerCount =
@@ -311,21 +374,6 @@ export class PurchaseContractQueryService {
     }
 
     if (pc.salesContractId) {
-      const activePcs = await this.model.findAll({
-        where: {
-          salesContractId: pc.salesContractId,
-          status: { [Op.notIn]: ['Cancelled', 'Rejected'] },
-        },
-        include: [
-          {
-            model: PurchaseContractItem,
-            as: 'items',
-            attributes: ['id', 'quantity'],
-          },
-        ],
-        attributes: ['id', 'contractNumber', 'quantity', 'status'],
-        order: [['id', 'ASC']],
-      });
       json.activePurchaseContracts = activePcs.map((p) => {
         let pQty = 0;
         if (
@@ -354,20 +402,6 @@ export class PurchaseContractQueryService {
           json.activePurchaseContracts;
       }
     }
-
-    const attachmentLinks = await this.attachmentLinkModel
-      .findAll({
-        where: { purchaseContractId: id },
-        include: [
-          {
-            model: Attachment,
-            as: 'attachment',
-            attributes: ['id', 'originalName', 'mimeType', 'fileSize'],
-          },
-        ],
-        order: [['createdAt', 'DESC']],
-      })
-      .catch(() => []);
 
     json.attachments = attachmentLinks.map((l) => ({
       id: l.id,
@@ -426,42 +460,38 @@ export class PurchaseContractQueryService {
     });
     if (!pc) throw new NotFoundException('Purchase Contract not found');
 
-    // Single aggregation query — no N+1, no in-memory math
-    const [financials]: any[] = await this.sequelize.query(
-      `
-      SELECT
-        COUNT(scs.id)                                           AS shipment_count,
-        COALESCE(SUM(scs.quantity), 0)                         AS total_quantity,
-        COALESCE(AVG(scs.purchase_rate) FILTER (WHERE scs.purchase_rate IS NOT NULL), 0) AS avg_purchase_rate,
-        COALESCE(SUM(scs.freight) FILTER (WHERE scs.freight IS NOT NULL), 0)             AS total_freight,
-        COALESCE(AVG(scs.freight) FILTER (WHERE scs.freight IS NOT NULL), 0)             AS avg_freight,
-        COALESCE(SUM(scs.forex) FILTER (WHERE scs.forex IS NOT NULL), 0)                AS total_forex,
-        COALESCE(AVG(scs.forex) FILTER (WHERE scs.forex IS NOT NULL), 0)                AS avg_forex,
-        COALESCE(SUM(scs.quantity * scs.purchase_rate) FILTER (WHERE scs.purchase_rate IS NOT NULL), 0) AS contract_value,
-        COALESCE(SUM(scs.no_of_containers), 0)                 AS container_count
-      FROM purchase_contract_shipments pcs
-      JOIN sales_contract_shipments scs ON scs.id = pcs.shipment_id
-      WHERE pcs.purchase_contract_id = :id
-        AND scs.status != 'Cancelled'
-      `,
-      { replacements: { id }, type: QueryTypes.SELECT },
-    );
+    // Execute independent summary queries concurrently and reuse docs in health calculation
+    const [[financials], docs, timeline, allocationSummary] = await Promise.all([
+      this.sequelize.query(
+        `
+        SELECT
+          COUNT(scs.id)                                           AS shipment_count,
+          COALESCE(SUM(scs.quantity), 0)                         AS total_quantity,
+          COALESCE(AVG(scs.purchase_rate) FILTER (WHERE scs.purchase_rate IS NOT NULL), 0) AS avg_purchase_rate,
+          COALESCE(SUM(scs.freight) FILTER (WHERE scs.freight IS NOT NULL), 0)             AS total_freight,
+          COALESCE(AVG(scs.freight) FILTER (WHERE scs.freight IS NOT NULL), 0)             AS avg_freight,
+          COALESCE(SUM(scs.forex) FILTER (WHERE scs.forex IS NOT NULL), 0)                AS total_forex,
+          COALESCE(AVG(scs.forex) FILTER (WHERE scs.forex IS NOT NULL), 0)                AS avg_forex,
+          COALESCE(SUM(scs.quantity * scs.purchase_rate) FILTER (WHERE scs.purchase_rate IS NOT NULL), 0) AS contract_value,
+          COALESCE(SUM(scs.no_of_containers), 0)                 AS container_count
+        FROM purchase_contract_shipments pcs
+        JOIN sales_contract_shipments scs ON scs.id = pcs.shipment_id
+        WHERE pcs.purchase_contract_id = :id
+          AND scs.status != 'Cancelled'
+        `,
+        { replacements: { id }, type: QueryTypes.SELECT },
+      ) as Promise<any[]>,
+      this.docModel.findAll({
+        where: { purchaseContractId: id },
+        attributes: ['id', 'attachmentId'],
+      }),
+      this.getTimelineSummary(id, companyId),
+      this.computeAllocationSummary(id),
+    ]);
 
-    // Document summary
-    const docs = await this.docModel.findAll({
-      where: { purchaseContractId: id },
-    });
     const totalDocs = docs.length;
     const uploadedDocs = docs.filter((d) => !!d.attachmentId).length;
-
-    // Timeline summary
-    const timeline = await this.getTimelineSummary(id, companyId);
-
-    // Health score
-    const health = await this.computeHealthScore(id);
-
-    // Allocation summary
-    const allocationSummary = await this.computeAllocationSummary(id);
+    const health = await this.computeHealthScore(id, docs);
 
     return {
       contractInfo: {
@@ -679,8 +709,8 @@ export class PurchaseContractQueryService {
         MIN(scs.shipment_date) FILTER (WHERE scs.shipment_date::text >= :today AND scs.status != 'Delivered')                AS next_shipment_date
       FROM purchase_contract_shipments pcs
       JOIN sales_contract_shipments scs ON scs.id = pcs.shipment_id
+      ${companyId ? 'JOIN purchase_contracts pc ON pc.id = pcs.purchase_contract_id AND pc.company_id = :companyId' : ''}
       WHERE pcs.purchase_contract_id = :id
-      ${companyId ? `AND (SELECT company_id FROM purchase_contracts WHERE id = pcs.purchase_contract_id) = :companyId` : ''}
       `,
       {
         replacements: { id, today: todayStr, companyId },
@@ -702,68 +732,64 @@ export class PurchaseContractQueryService {
     const companyWhere = companyId ? 'WHERE company_id = :companyId' : '';
     if (companyId) replacements.companyId = companyId;
 
-    const [stats]: any[] = await this.sequelize.query(
-      `
-      SELECT
-        COUNT(*)                                                       AS total_contracts,
-        COUNT(*) FILTER (WHERE status = 'In Progress')                AS active,
-        COUNT(*) FILTER (WHERE status = 'Awaiting Documents')         AS awaiting_documents,
-        COUNT(*) FILTER (WHERE status = 'Ready for Dispatch')         AS ready_for_dispatch,
-        COUNT(*) FILTER (WHERE status = 'Completed')                  AS completed,
-        COUNT(*) FILTER (WHERE status = 'Closed')                     AS closed,
-        COUNT(*) FILTER (WHERE status = 'Cancelled')                  AS cancelled,
-        COUNT(*) FILTER (WHERE status = 'Draft')                      AS draft
-      FROM purchase_contracts
-      ${companyWhere}
-      `,
-      { replacements, type: QueryTypes.SELECT },
-    );
-
-    // Overdue shipments across all contracts
-    const [overdueStats]: any[] = await this.sequelize.query(
-      `
-      SELECT
-        COUNT(*) FILTER (WHERE scs.shipment_date < NOW()::date AND scs.status NOT IN ('Delivered','Cancelled'))  AS overdue_shipments,
-        COUNT(*) FILTER (WHERE scs.shipment_date >= NOW()::date AND scs.status != 'Delivered')                   AS upcoming_shipments
-      FROM purchase_contract_shipments pcs
-      JOIN sales_contract_shipments scs ON scs.id = pcs.shipment_id
-      JOIN purchase_contracts pc ON pc.id = pcs.purchase_contract_id
-      WHERE pc.status NOT IN ('Cancelled','Closed')
-      ${companyId ? 'AND pc.company_id = :companyId' : ''}
-      `,
-      { replacements, type: QueryTypes.SELECT },
-    );
-
-    // Financial aggregation across all active contracts
-    const [financials]: any[] = await this.sequelize.query(
-      `
-      SELECT
-        COALESCE(SUM(scs.quantity), 0)                                       AS total_quantity,
-        COALESCE(SUM(scs.quantity * scs.purchase_rate)
-          FILTER (WHERE scs.purchase_rate IS NOT NULL), 0)                   AS total_value,
-        COUNT(DISTINCT pcs.purchase_contract_id)                             AS contracts_with_shipments
-      FROM purchase_contract_shipments pcs
-      JOIN sales_contract_shipments scs ON scs.id = pcs.shipment_id
-      JOIN purchase_contracts pc ON pc.id = pcs.purchase_contract_id
-      WHERE pc.status NOT IN ('Cancelled','Closed')
-        AND scs.status != 'Cancelled'
+    const [[stats], [overdueStats], [financials], [docStats]] = await Promise.all([
+      this.sequelize.query(
+        `
+        SELECT
+          COUNT(*)                                                       AS total_contracts,
+          COUNT(*) FILTER (WHERE status = 'In Progress')                AS active,
+          COUNT(*) FILTER (WHERE status = 'Awaiting Documents')         AS awaiting_documents,
+          COUNT(*) FILTER (WHERE status = 'Ready for Dispatch')         AS ready_for_dispatch,
+          COUNT(*) FILTER (WHERE status = 'Completed')                  AS completed,
+          COUNT(*) FILTER (WHERE status = 'Closed')                     AS closed,
+          COUNT(*) FILTER (WHERE status = 'Cancelled')                  AS cancelled,
+          COUNT(*) FILTER (WHERE status = 'Draft')                      AS draft
+        FROM purchase_contracts
+        ${companyWhere}
+        `,
+        { replacements, type: QueryTypes.SELECT },
+      ) as Promise<any[]>,
+      this.sequelize.query(
+        `
+        SELECT
+          COUNT(*) FILTER (WHERE scs.shipment_date < NOW()::date AND scs.status NOT IN ('Delivered','Cancelled'))  AS overdue_shipments,
+          COUNT(*) FILTER (WHERE scs.shipment_date >= NOW()::date AND scs.status != 'Delivered')                   AS upcoming_shipments
+        FROM purchase_contract_shipments pcs
+        JOIN sales_contract_shipments scs ON scs.id = pcs.shipment_id
+        JOIN purchase_contracts pc ON pc.id = pcs.purchase_contract_id
+        WHERE pc.status NOT IN ('Cancelled','Closed')
         ${companyId ? 'AND pc.company_id = :companyId' : ''}
-      `,
-      { replacements, type: QueryTypes.SELECT },
-    );
-
-    // Pending documents
-    const [docStats]: any[] = await this.sequelize.query(
-      `
-      SELECT COUNT(*) AS documents_pending
-      FROM purchase_contract_required_documents pcrd
-      JOIN purchase_contracts pc ON pc.id = pcrd.purchase_contract_id
-      WHERE pcrd.attachment_id IS NULL
-        AND pc.status NOT IN ('Cancelled','Closed','Completed')
-        ${companyId ? 'AND pc.company_id = :companyId' : ''}
-      `,
-      { replacements, type: QueryTypes.SELECT },
-    );
+        `,
+        { replacements, type: QueryTypes.SELECT },
+      ) as Promise<any[]>,
+      this.sequelize.query(
+        `
+        SELECT
+          COALESCE(SUM(scs.quantity), 0)                                       AS total_quantity,
+          COALESCE(SUM(scs.quantity * scs.purchase_rate)
+            FILTER (WHERE scs.purchase_rate IS NOT NULL), 0)                   AS total_value,
+          COUNT(DISTINCT pcs.purchase_contract_id)                             AS contracts_with_shipments
+        FROM purchase_contract_shipments pcs
+        JOIN sales_contract_shipments scs ON scs.id = pcs.shipment_id
+        JOIN purchase_contracts pc ON pc.id = pcs.purchase_contract_id
+        WHERE pc.status NOT IN ('Cancelled','Closed')
+          AND scs.status != 'Cancelled'
+          ${companyId ? 'AND pc.company_id = :companyId' : ''}
+        `,
+        { replacements, type: QueryTypes.SELECT },
+      ) as Promise<any[]>,
+      this.sequelize.query(
+        `
+        SELECT COUNT(*) AS documents_pending
+        FROM purchase_contract_required_documents pcrd
+        JOIN purchase_contracts pc ON pc.id = pcrd.purchase_contract_id
+        WHERE pcrd.attachment_id IS NULL
+          AND pc.status NOT IN ('Cancelled','Closed','Completed')
+          ${companyId ? 'AND pc.company_id = :companyId' : ''}
+        `,
+        { replacements, type: QueryTypes.SELECT },
+      ) as Promise<any[]>,
+    ]);
 
     return {
       contracts: {
@@ -789,28 +815,30 @@ export class PurchaseContractQueryService {
   }
 
   // ─── CONTRACT HEALTH SCORE ────────────────────────────────────────────────────
-  async computeHealthScore(id: number) {
+  async computeHealthScore(id: number, preloadedDocs?: any[]) {
     const todayStr = new Date().toISOString().split('T')[0];
 
-    // Shipment completion
-    const [shipmentStats]: any[] = await this.sequelize.query(
-      `
-      SELECT
-        COUNT(*)                                                             AS total,
-        COUNT(*) FILTER (WHERE scs.status = 'Delivered')                    AS delivered,
-        COUNT(*) FILTER (WHERE scs.shipment_date::text < :today
-          AND scs.status NOT IN ('Delivered','Cancelled'))                   AS overdue
-      FROM purchase_contract_shipments pcs
-      JOIN sales_contract_shipments scs ON scs.id = pcs.shipment_id
-      WHERE pcs.purchase_contract_id = :id
-      `,
-      { replacements: { id, today: todayStr }, type: QueryTypes.SELECT },
-    );
-
-    // Document completion
-    const docs = await this.docModel.findAll({
-      where: { purchaseContractId: id },
-    });
+    const [[shipmentStats], docs] = await Promise.all([
+      this.sequelize.query(
+        `
+        SELECT
+          COUNT(*)                                                             AS total,
+          COUNT(*) FILTER (WHERE scs.status = 'Delivered')                    AS delivered,
+          COUNT(*) FILTER (WHERE scs.shipment_date::text < :today
+            AND scs.status NOT IN ('Delivered','Cancelled'))                   AS overdue
+        FROM purchase_contract_shipments pcs
+        JOIN sales_contract_shipments scs ON scs.id = pcs.shipment_id
+        WHERE pcs.purchase_contract_id = :id
+        `,
+        { replacements: { id, today: todayStr }, type: QueryTypes.SELECT },
+      ) as Promise<any[]>,
+      preloadedDocs !== undefined
+        ? Promise.resolve(preloadedDocs)
+        : this.docModel.findAll({
+            where: { purchaseContractId: id },
+            attributes: ['id', 'attachmentId'],
+          }),
+    ]);
     const totalDocs = docs.length;
     const uploadedDocs = docs.filter((d) => !!d.attachmentId).length;
 

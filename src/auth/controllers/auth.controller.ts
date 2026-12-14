@@ -148,7 +148,7 @@ export class AuthController {
     }
 
     const userId = req.user.userId || req.user.sub;
-    const user = await this.usersService.findByIdWithRoles(userId);
+    const user = await this.usersService.findByIdWithWorkspaces(userId);
     if (!user) throw new UnauthorizedException('User not found');
 
     // Determine type

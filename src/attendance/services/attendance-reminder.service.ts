@@ -44,13 +44,15 @@ export class AttendanceReminderService {
   @Cron('* * * * *')
   async sendAttendanceReminders() {
     try {
-      // 1. Fetch active branch timezones
-      const branches = await this.employeeModel.sequelize.models.Branch.findAll(
-        {
+      // 1-2. Fetch branch timezones, shifts, and company policies
+      const [branches, shifts, policies] = await Promise.all([
+        this.employeeModel.sequelize.models.Branch.findAll({
           attributes: ['timezone'],
           group: ['timezone'],
-        },
-      );
+        }),
+        this.shiftModel.findAll(),
+        this.policyModel.findAll(),
+      ]);
       const timezones = Array.from(
         new Set(branches.map((b) => (b as any).timezone || 'Asia/Kolkata')),
       );
@@ -58,9 +60,6 @@ export class AttendanceReminderService {
         timezones.push('Asia/Kolkata');
       }
 
-      // 2. Fetch all shifts and company policies
-      const shifts = await this.shiftModel.findAll();
-      const policies = await this.policyModel.findAll();
       const policiesMap = new Map(policies.map((p) => [p.companyId, p]));
 
       const now = new Date();
@@ -183,53 +182,50 @@ export class AttendanceReminderService {
           continue;
         }
 
-        // Cache holidays and leave requests for today to avoid N+1 queries
+        // Cache holidays, leave requests, and records concurrently to avoid N+1 queries
         const companyIds = Array.from(
           new Set(employees.map((e) => e.companyId)),
         );
+        const empIds = employees.map((e) => e.id);
 
-        const holidays = await this.holidayModel.findAll({
-          where: {
-            holidayDate: todayDateStr,
-            isActive: true,
-          },
-          include: [
-            {
-              model: HolidayCompany,
-              where: { companyId: companyIds },
-              required: false,
+        const [holidays, leaves, records, yesterdayRecords] = await Promise.all([
+          this.holidayModel.findAll({
+            where: {
+              holidayDate: todayDateStr,
+              isActive: true,
             },
-          ],
-        });
-
-        const leaves = await this.leaveRequestModel.findAll({
-          where: {
-            status: LeaveRequestStatus.APPROVED,
-            fromDate: { [Op.lte]: todayDateStr },
-            toDate: { [Op.gte]: todayDateStr },
-            employeeId: employees.map((e) => e.id),
-          },
-        });
+            include: [
+              {
+                model: HolidayCompany,
+                where: { companyId: companyIds },
+                required: false,
+              },
+            ],
+          }),
+          this.leaveRequestModel.findAll({
+            where: {
+              status: LeaveRequestStatus.APPROVED,
+              fromDate: { [Op.lte]: todayDateStr },
+              toDate: { [Op.gte]: todayDateStr },
+              employeeId: empIds,
+            },
+          }),
+          this.recordModel.findAll({
+            where: {
+              date: todayDateStr,
+              employeeId: empIds,
+            },
+          }),
+          this.recordModel.findAll({
+            where: {
+              date: yesterdayDateStr,
+              employeeId: empIds,
+            },
+          }),
+        ]);
 
         const leaveMap = new Set(leaves.map((l) => l.employeeId));
-
-        // Get daily attendance records for these employees
-        const records = await this.recordModel.findAll({
-          where: {
-            date: todayDateStr,
-            employeeId: employees.map((e) => e.id),
-          },
-        });
-
         const recordMap = new Map(records.map((r) => [r.employeeId, r]));
-
-        // Get yesterday's records (for night shift crossover check-outs)
-        const yesterdayRecords = await this.recordModel.findAll({
-          where: {
-            date: yesterdayDateStr,
-            employeeId: employees.map((e) => e.id),
-          },
-        });
         const yesterdayRecordMap = new Map(
           yesterdayRecords.map((r) => [r.employeeId, r]),
         );

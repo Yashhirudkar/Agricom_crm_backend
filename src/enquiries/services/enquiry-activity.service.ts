@@ -306,6 +306,7 @@ export class EnquiryActivityService {
       if (match) {
         enquiry = await this.enquiryModel.findOne({
           where: { enquiryNo: match[0].toUpperCase() },
+          attributes: ['id'],
         });
       }
 
@@ -315,9 +316,12 @@ export class EnquiryActivityService {
             activityType: EnquiryActivityType.WHATSAPP_SENT,
             whatsappMessageId: data.stanzaId,
           },
+          attributes: ['enquiryId'],
         });
         if (sentLog) {
-          enquiry = await this.enquiryModel.findByPk(sentLog.enquiryId);
+          enquiry = await this.enquiryModel.findByPk(sentLog.enquiryId, {
+            attributes: ['id'],
+          });
         }
       }
 
@@ -506,29 +510,39 @@ export class EnquiryActivityService {
     bidHistory: Array<{ amount: number; currency: string; createdAt: Date }>;
     offerHistory: Array<{ amount: number; currency: string; createdAt: Date }>;
   }> {
-    const enquiry = await this.enquiryModel.findByPk(enquiryId);
+    const [enquiry, records] = await Promise.all([
+      this.enquiryModel.findByPk(enquiryId, {
+        attributes: ['id', 'bidCurrency'],
+      }),
+      this.activityModel.findAll({
+        where: {
+          enquiryId,
+          activityType: {
+            [Op.in]: [
+              EnquiryActivityType.ENQUIRY_CREATED,
+              EnquiryActivityType.PRICE_UPDATED,
+              EnquiryActivityType.BID_UPDATED,
+              EnquiryActivityType.OFFER_UPDATED,
+            ],
+          },
+        },
+        attributes: [
+          'id',
+          'activityType',
+          'bidAmount',
+          'offerAmount',
+          'currency',
+          'createdAt',
+        ],
+        order: [['id', 'DESC']],
+        limit: 50,
+      }),
+    ]);
     if (!enquiry) {
       throw new NotFoundException(`Enquiry #${enquiryId} not found`);
     }
 
     const defaultCurrency = enquiry.bidCurrency || 'USD';
-
-    // Fetch activities related to price creation and updates, ordered DESC (latest first)
-    const records = await this.activityModel.findAll({
-      where: {
-        enquiryId,
-        activityType: {
-          [Op.in]: [
-            EnquiryActivityType.ENQUIRY_CREATED,
-            EnquiryActivityType.PRICE_UPDATED,
-            EnquiryActivityType.BID_UPDATED,
-            EnquiryActivityType.OFFER_UPDATED,
-          ],
-        },
-      },
-      order: [['id', 'DESC']],
-      limit: 50,
-    });
 
     const bidHistory: Array<{
       amount: number;

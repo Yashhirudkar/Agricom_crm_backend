@@ -164,45 +164,41 @@ export class MonthlyStockSummaryService {
     const record = await this.summaryModel.findOne({
       where: { id, ...(companyId && { companyId }) },
       include: [
-        { model: MonthlyStockSummaryCountry, as: 'countries' },
+        {
+          model: MonthlyStockSummaryCountry,
+          as: 'countries',
+          separate: true,
+        },
         { model: User, as: 'creator', attributes: ['id', 'name', 'email'] },
         { model: User, as: 'updater', attributes: ['id', 'name', 'email'] },
         { model: User, as: 'publisher', attributes: ['id', 'name', 'email'] },
         {
           model: MonthlyStockSection,
           as: 'sections',
+          separate: true,
+          order: [['displayOrder', 'ASC']],
           include: [
             {
               model: MonthlyStockSectionColumn,
               as: 'columns',
+              separate: true,
+              order: [['displayOrder', 'ASC']],
             },
             {
               model: MonthlyStockSectionRow,
               as: 'rows',
+              separate: true,
+              order: [['rowOrder', 'ASC']],
               include: [
                 {
                   model: MonthlyStockRowCell,
                   as: 'cells',
+                  separate: true,
                 },
               ],
             },
           ],
         },
-      ],
-      order: [
-        [{ model: MonthlyStockSection, as: 'sections' }, 'displayOrder', 'ASC'],
-        [
-          { model: MonthlyStockSection, as: 'sections' },
-          { model: MonthlyStockSectionColumn, as: 'columns' },
-          'displayOrder',
-          'ASC',
-        ],
-        [
-          { model: MonthlyStockSection, as: 'sections' },
-          { model: MonthlyStockSectionRow, as: 'rows' },
-          'rowOrder',
-          'ASC',
-        ],
       ],
     });
 
@@ -634,37 +630,51 @@ export class MonthlyStockSummaryService {
     const columnIdMap = new Map<number, number>();
 
     if (sourceSec.columns && sourceSec.columns.length > 0) {
-      for (const c of sourceSec.columns) {
-        const newCol = await this.columnModel.create({
+      const baseTs = Date.now();
+      const createdCols = await this.columnModel.bulkCreate(
+        sourceSec.columns.map((c, idx) => ({
           sectionId: newSection.id,
           columnName: c.columnName,
-          columnKey: `col_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+          columnKey: `col_${baseTs}_${idx}_${Math.random().toString(36).substring(2, 6)}`,
           displayOrder: c.displayOrder,
-        });
-        columnIdMap.set(c.id, newCol.id);
-      }
+        })) as any,
+        { returning: true },
+      );
+      sourceSec.columns.forEach((c, idx) => {
+        if (createdCols[idx]) {
+          columnIdMap.set(c.id, createdCols[idx].id);
+        }
+      });
     }
 
     if (sourceSec.rows && sourceSec.rows.length > 0) {
-      for (const r of sourceSec.rows) {
-        const newRow = await this.rowModel.create({
+      const createdRows = await this.rowModel.bulkCreate(
+        sourceSec.rows.map((r) => ({
           sectionId: newSection.id,
           rowOrder: r.rowOrder,
           isTotalRow: r.isTotalRow,
-        });
+        })) as any,
+        { returning: true },
+      );
 
-        if (r.cells && r.cells.length > 0) {
-          for (const cell of r.cells) {
-            const newColId = columnIdMap.get(cell.columnId);
-            if (newColId) {
-              await this.cellModel.create({
-                rowId: newRow.id,
-                columnId: newColId,
-                value: cell.value || '',
-              });
-            }
+      const cellPayloads: any[] = [];
+      sourceSec.rows.forEach((r, idx) => {
+        const newRow = createdRows[idx];
+        if (!newRow || !r.cells || r.cells.length === 0) return;
+        for (const cell of r.cells) {
+          const newColId = columnIdMap.get(cell.columnId);
+          if (newColId) {
+            cellPayloads.push({
+              rowId: newRow.id,
+              columnId: newColId,
+              value: cell.value || '',
+            });
           }
         }
+      });
+
+      if (cellPayloads.length > 0) {
+        await this.cellModel.bulkCreate(cellPayloads);
       }
     }
 
@@ -674,12 +684,14 @@ export class MonthlyStockSummaryService {
   async reorderSections(summaryId: number, dto: ReorderDto, companyId: number) {
     await this.assertEditableSummary(summaryId, companyId);
 
-    for (const item of dto.items) {
-      await this.sectionModel.update(
-        { displayOrder: item.order },
-        { where: { id: item.id, monthlyStockSummaryId: summaryId } },
-      );
-    }
+    await Promise.all(
+      dto.items.map((item) =>
+        this.sectionModel.update(
+          { displayOrder: item.order },
+          { where: { id: item.id, monthlyStockSummaryId: summaryId } },
+        ),
+      ),
+    );
 
     return this.findOne(summaryId, companyId);
   }
@@ -910,6 +922,184 @@ export class MonthlyStockSummaryService {
 
   // ─── BULK SAVE TRANSACTION ──────────────────────────────────────────────
 
+  private async saveSectionInTransaction(
+    summaryId: number,
+    sectionId: number,
+    dto: BulkSaveSectionDto,
+    transaction: any,
+  ): Promise<void> {
+    const section = await this.sectionModel.findOne({
+      where: { id: sectionId, monthlyStockSummaryId: summaryId },
+      transaction,
+    });
+
+    if (!section) {
+      throw new NotFoundException(`Section #${sectionId} not found.`);
+    }
+
+    await section.update(
+      {
+        ...(dto.sectionName && { sectionName: dto.sectionName }),
+        ...(dto.layoutWidth !== undefined && {
+          layoutWidth: dto.layoutWidth,
+        }),
+        ...(dto.layoutX !== undefined && { layoutX: dto.layoutX }),
+        ...(dto.layoutY !== undefined && { layoutY: dto.layoutY }),
+        ...(dto.layoutHeight !== undefined && {
+          layoutHeight: dto.layoutHeight,
+        }),
+      },
+      { transaction },
+    );
+
+    const columnKeyMap = new Map<string, number>();
+
+    if (dto.columns) {
+      const columnIdsInDto = dto.columns.map((c) => c.id).filter(Boolean);
+      if (columnIdsInDto.length > 0) {
+        await this.columnModel.destroy({
+          where: {
+            sectionId,
+            id: { [Op.notIn]: columnIdsInDto },
+          },
+          transaction,
+        });
+      }
+
+      const existingCols = dto.columns.filter((c) => Boolean(c.id));
+      const newCols = dto.columns.filter((c) => !c.id);
+
+      await Promise.all(
+        existingCols.map((col) => {
+          if (col.columnKey) {
+            columnKeyMap.set(col.columnKey, col.id!);
+          }
+          return this.columnModel.update(
+            { columnName: col.columnName, displayOrder: col.displayOrder },
+            { where: { id: col.id, sectionId }, transaction },
+          );
+        }),
+      );
+
+      if (newCols.length > 0) {
+        const baseTs = Date.now();
+        const generatedKeys = newCols.map(
+          (col, idx) =>
+            col.columnKey ||
+            `col_${baseTs}_${idx}_${Math.random().toString(36).substring(2, 6)}`,
+        );
+        const createdCols = await this.columnModel.bulkCreate(
+          newCols.map((col, idx) => ({
+            sectionId,
+            columnName: col.columnName,
+            columnKey: generatedKeys[idx],
+            displayOrder: col.displayOrder || 1,
+          })) as any,
+          { returning: true, transaction },
+        );
+        createdCols.forEach((createdCol, idx) => {
+          columnKeyMap.set(generatedKeys[idx], createdCol.id);
+        });
+      }
+    }
+
+    if (dto.rows) {
+      const rowIdsInDto = dto.rows.map((r) => r.id).filter(Boolean) as number[];
+      if (rowIdsInDto.length > 0) {
+        await this.rowModel.destroy({
+          where: {
+            sectionId,
+            id: { [Op.notIn]: rowIdsInDto },
+          },
+          transaction,
+        });
+      }
+
+      const existingRowsList =
+        rowIdsInDto.length > 0
+          ? await this.rowModel.findAll({
+              where: { id: { [Op.in]: rowIdsInDto }, sectionId },
+              transaction,
+            })
+          : [];
+      const existingRowById = new Map(existingRowsList.map((r) => [r.id, r]));
+
+      const rowUpdates: Promise<any>[] = [];
+      const rowsToCreate: Array<{ dtoIndex: number; rowOrder: number; isTotalRow: boolean }> = [];
+      const resolvedRowIds = new Array<number>(dto.rows.length);
+
+      dto.rows.forEach((r, idx) => {
+        const existing = r.id ? existingRowById.get(r.id) : undefined;
+        if (existing) {
+          resolvedRowIds[idx] = existing.id;
+          rowUpdates.push(
+            existing.update(
+              {
+                rowOrder: r.rowOrder ?? existing.rowOrder,
+                isTotalRow: r.isTotalRow ?? existing.isTotalRow,
+              },
+              { transaction },
+            ),
+          );
+        } else {
+          rowsToCreate.push({
+            dtoIndex: idx,
+            rowOrder: r.rowOrder || 1,
+            isTotalRow: r.isTotalRow || false,
+          });
+        }
+      });
+
+      const [, createdRows] = await Promise.all([
+        Promise.all(rowUpdates),
+        rowsToCreate.length > 0
+          ? this.rowModel.bulkCreate(
+              rowsToCreate.map(({ rowOrder, isTotalRow }) => ({
+                sectionId,
+                rowOrder,
+                isTotalRow,
+              })) as any,
+              { returning: true, transaction },
+            )
+          : Promise.resolve([]),
+      ]);
+
+      rowsToCreate.forEach((item, idx) => {
+        if (createdRows[idx]) {
+          resolvedRowIds[item.dtoIndex] = createdRows[idx].id;
+        }
+      });
+
+      const cellMap = new Map<
+        string,
+        { rowId: number; columnId: number; value: string }
+      >();
+      dto.rows.forEach((r, idx) => {
+        const rowId = resolvedRowIds[idx];
+        if (!rowId || !r.cells || r.cells.length === 0) return;
+        for (const cell of r.cells) {
+          const targetColumnId =
+            cell.columnId ||
+            (cell.columnKey ? columnKeyMap.get(cell.columnKey) : null);
+          if (!targetColumnId) continue;
+          cellMap.set(`${rowId}:${targetColumnId}`, {
+            rowId,
+            columnId: targetColumnId,
+            value: cell.value || '',
+          });
+        }
+      });
+
+      const cellPayloads = Array.from(cellMap.values());
+      if (cellPayloads.length > 0) {
+        await this.cellModel.bulkCreate(cellPayloads as any, {
+          updateOnDuplicate: ['value', 'updatedAt'],
+          transaction,
+        });
+      }
+    }
+  }
+
   async bulkSaveSection(
     summaryId: number,
     sectionId: number,
@@ -918,138 +1108,14 @@ export class MonthlyStockSummaryService {
   ) {
     await this.assertEditableSummary(summaryId, companyId);
 
-    const section = await this.sectionModel.findOne({
-      where: { id: sectionId, monthlyStockSummaryId: summaryId },
-    });
-
-    if (!section) {
-      throw new NotFoundException(`Section #${sectionId} not found.`);
-    }
-
     const transaction = await this.sectionModel.sequelize.transaction();
-
     try {
-      await section.update(
-        {
-          ...(dto.sectionName && { sectionName: dto.sectionName }),
-          ...(dto.layoutWidth !== undefined && {
-            layoutWidth: dto.layoutWidth,
-          }),
-          ...(dto.layoutX !== undefined && { layoutX: dto.layoutX }),
-          ...(dto.layoutY !== undefined && { layoutY: dto.layoutY }),
-          ...(dto.layoutHeight !== undefined && {
-            layoutHeight: dto.layoutHeight,
-          }),
-        },
-        { transaction },
+      await this.saveSectionInTransaction(
+        summaryId,
+        sectionId,
+        dto,
+        transaction,
       );
-
-      // Sync Columns if provided
-      const columnKeyMap = new Map<string, number>();
-
-      if (dto.columns) {
-        const columnIdsInDto = dto.columns.map((c) => c.id).filter(Boolean);
-        if (columnIdsInDto.length > 0) {
-          // Destroy columns removed from section
-          await this.columnModel.destroy({
-            where: {
-              sectionId,
-              id: { [Op.notIn]: columnIdsInDto },
-            },
-            transaction,
-          });
-        }
-
-        for (const col of dto.columns) {
-          if (col.id) {
-            await this.columnModel.update(
-              { columnName: col.columnName, displayOrder: col.displayOrder },
-              { where: { id: col.id, sectionId }, transaction },
-            );
-            if (col.columnKey) {
-              columnKeyMap.set(col.columnKey, col.id);
-            }
-          } else {
-            const columnKey =
-              col.columnKey ||
-              `col_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-            const createdCol = await this.columnModel.create(
-              {
-                sectionId,
-                columnName: col.columnName,
-                columnKey,
-                displayOrder: col.displayOrder || 1,
-              },
-              { transaction },
-            );
-            columnKeyMap.set(columnKey, createdCol.id);
-          }
-        }
-      }
-
-      // Sync Rows and Cells if provided
-      if (dto.rows) {
-        const rowIdsInDto = dto.rows.map((r) => r.id).filter(Boolean);
-        if (rowIdsInDto.length > 0) {
-          // Destroy rows removed from section
-          await this.rowModel.destroy({
-            where: {
-              sectionId,
-              id: { [Op.notIn]: rowIdsInDto },
-            },
-            transaction,
-          });
-        }
-
-        for (const r of dto.rows) {
-          let rowRecord: MonthlyStockSectionRow;
-
-          if (r.id) {
-            rowRecord = await this.rowModel.findOne({
-              where: { id: r.id, sectionId },
-              transaction,
-            });
-            if (rowRecord) {
-              await rowRecord.update(
-                {
-                  rowOrder: r.rowOrder ?? rowRecord.rowOrder,
-                  isTotalRow: r.isTotalRow ?? rowRecord.isTotalRow,
-                },
-                { transaction },
-              );
-            }
-          }
-
-          if (!rowRecord) {
-            rowRecord = await this.rowModel.create(
-              {
-                sectionId,
-                rowOrder: r.rowOrder || 1,
-                isTotalRow: r.isTotalRow || false,
-              },
-              { transaction },
-            );
-          }
-
-          if (r.cells && r.cells.length > 0) {
-            for (const cell of r.cells) {
-              const targetColumnId =
-                cell.columnId ||
-                (cell.columnKey ? columnKeyMap.get(cell.columnKey) : null);
-              if (!targetColumnId) continue;
-
-              const [cellInstance] = await this.cellModel.findOrBuild({
-                where: { rowId: rowRecord.id, columnId: targetColumnId },
-                transaction,
-              });
-
-              cellInstance.value = cell.value || '';
-              await cellInstance.save({ transaction });
-            }
-          }
-        }
-      }
-
       await transaction.commit();
     } catch (err) {
       await transaction.rollback();
@@ -1070,15 +1136,22 @@ export class MonthlyStockSummaryService {
       return this.findOne(summaryId, companyId);
     }
 
-    for (const secData of dto.sections) {
-      if (secData.sectionId) {
-        await this.bulkSaveSection(
-          summaryId,
-          secData.sectionId,
-          secData,
-          companyId,
-        );
+    const transaction = await this.sectionModel.sequelize.transaction();
+    try {
+      for (const secData of dto.sections) {
+        if (secData.sectionId) {
+          await this.saveSectionInTransaction(
+            summaryId,
+            secData.sectionId,
+            secData,
+            transaction,
+          );
+        }
       }
+      await transaction.commit();
+    } catch (err) {
+      await transaction.rollback();
+      throw err;
     }
 
     return this.findOne(summaryId, companyId);

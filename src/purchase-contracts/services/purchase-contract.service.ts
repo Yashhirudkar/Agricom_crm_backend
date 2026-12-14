@@ -65,6 +65,8 @@ const STATUS_TRANSITIONS: Record<string, string[]> = {
 
 @Injectable()
 export class PurchaseContractService {
+  private logisticsSeqEnsured = false;
+
   constructor(
     @InjectModel(PurchaseContract)
     private readonly model: typeof PurchaseContract,
@@ -90,66 +92,87 @@ export class PurchaseContractService {
     dto: any,
     contractType = 'MTT',
   ) {
-    if (dto.buyerId) {
-      const buyer = await Partner.findOne({
-        where: { id: dto.buyerId, companyId },
-      });
-      if (!buyer)
-        throw new BadRequestException(
-          'Buyer not found or does not belong to company',
-        );
+    const requiredRoleName =
+      String(contractType).toLowerCase() === 'export'
+        ? 'DOMESTIC BROKER'
+        : 'INTERNATIONAL BROKER';
+
+    const [buyer, seller, broker, requiredRole, pt, shipmentType] =
+      await Promise.all([
+        dto.buyerId
+          ? Partner.findOne({
+              where: { id: dto.buyerId, companyId },
+              attributes: ['id'],
+            })
+          : Promise.resolve(true),
+        dto.sellerId
+          ? Partner.findOne({
+              where: { id: dto.sellerId, companyId },
+              attributes: ['id'],
+            })
+          : Promise.resolve(true),
+        dto.brokerId
+          ? Partner.findOne({
+              where: { id: dto.brokerId, companyId },
+              attributes: ['id', 'partnerRoleId'],
+            })
+          : Promise.resolve(null),
+        dto.brokerId
+          ? PartnerRole.findOne({
+              where: { name: { [Op.iLike]: requiredRoleName } },
+              attributes: ['id'],
+            })
+          : Promise.resolve(null),
+        dto.paymentTermId
+          ? PaymentTerm.findOne({
+              where: { id: dto.paymentTermId, companyId },
+              attributes: ['id'],
+            })
+          : Promise.resolve(true),
+        dto.shipmentTypeId
+          ? ShipmentType.findOne({
+              where: { id: dto.shipmentTypeId, companyId },
+              attributes: ['id'],
+            })
+          : Promise.resolve(true),
+      ]);
+
+    if (dto.buyerId && !buyer) {
+      throw new BadRequestException(
+        'Buyer not found or does not belong to company',
+      );
     }
-    if (dto.sellerId) {
-      const seller = await Partner.findOne({
-        where: { id: dto.sellerId, companyId },
-      });
-      if (!seller)
-        throw new BadRequestException(
-          'Seller not found or does not belong to company',
-        );
+    if (dto.sellerId && !seller) {
+      throw new BadRequestException(
+        'Seller not found or does not belong to company',
+      );
     }
     if (dto.brokerId) {
-      const broker = await Partner.findOne({
-        where: { id: dto.brokerId, companyId },
-      });
-      if (!broker)
+      if (!broker) {
         throw new BadRequestException(
           'Broker not found or does not belong to company',
         );
-
-      const requiredRoleName =
-        String(contractType).toLowerCase() === 'export'
-          ? 'DOMESTIC BROKER'
-          : 'INTERNATIONAL BROKER';
-      const requiredRole = await PartnerRole.findOne({
-        where: { name: { [Op.iLike]: requiredRoleName } },
-      });
-      if (!requiredRole)
+      }
+      if (!requiredRole) {
         throw new BadRequestException(
           `Required broker role "${requiredRoleName}" is not configured`,
         );
-      if (broker.partnerRoleId !== requiredRole.id)
+      }
+      if ((broker as any).partnerRoleId !== (requiredRole as any).id) {
         throw new BadRequestException(
           `Broker must have the "${requiredRoleName}" role for ${contractType} contracts`,
         );
+      }
     }
-    if (dto.paymentTermId) {
-      const pt = await PaymentTerm.findOne({
-        where: { id: dto.paymentTermId, companyId },
-      });
-      if (!pt)
-        throw new BadRequestException(
-          'Payment Term not found or does not belong to company',
-        );
+    if (dto.paymentTermId && !pt) {
+      throw new BadRequestException(
+        'Payment Term not found or does not belong to company',
+      );
     }
-    if (dto.shipmentTypeId) {
-      const shipmentType = await ShipmentType.findOne({
-        where: { id: dto.shipmentTypeId, companyId },
-      });
-      if (!shipmentType)
-        throw new BadRequestException(
-          'Shipment Type not found or does not belong to company',
-        );
+    if (dto.shipmentTypeId && !shipmentType) {
+      throw new BadRequestException(
+        'Shipment Type not found or does not belong to company',
+      );
     }
   }
 
@@ -580,9 +603,8 @@ export class PurchaseContractService {
     forceNew: boolean = false,
     requestedQuantity?: number,
   ): Promise<PurchaseContract> {
-    const salesContract = await this.salesContractModel.findByPk(
-      salesContractId,
-      {
+    const [salesContract, existingPcs] = await Promise.all([
+      this.salesContractModel.findByPk(salesContractId, {
         attributes: [
           'id',
           'contractNumber',
@@ -604,20 +626,19 @@ export class PurchaseContractService {
             include: [{ model: Product, attributes: ['name'] }],
           },
         ],
-      },
-    );
+      }),
+      this.model.findAll({
+        where: {
+          salesContractId,
+          status: { [Op.notIn]: ['Cancelled', 'Rejected'] },
+        },
+        include: [
+          { model: PurchaseContractItem, as: 'items', attributes: ['quantity'] },
+        ],
+        order: [['id', 'ASC']],
+      }),
+    ]);
     if (!salesContract) throw new NotFoundException('Sales Contract not found');
-
-    const existingPcs = await this.model.findAll({
-      where: {
-        salesContractId,
-        status: { [Op.notIn]: ['Cancelled', 'Rejected'] },
-      },
-      include: [
-        { model: PurchaseContractItem, as: 'items', attributes: ['quantity'] },
-      ],
-      order: [['id', 'ASC']],
-    });
 
     let salesQty = Number(salesContract.totalQuantity) || 0;
     if (salesQty === 0 && salesContract.items?.length) {
@@ -735,11 +756,21 @@ export class PurchaseContractService {
       );
 
       if (initialShipmentIds?.length) {
-        for (const sId of initialShipmentIds) {
-          await this.shipmentLinkModel.findOrCreate({
-            where: { purchaseContractId: pc.id, shipmentId: sId },
-            defaults: { purchaseContractId: pc.id, shipmentId: sId } as any,
-          });
+        if (typeof (this.shipmentLinkModel as any).bulkCreate === 'function') {
+          await this.shipmentLinkModel.bulkCreate(
+            initialShipmentIds.map((sId) => ({
+              purchaseContractId: pc.id,
+              shipmentId: sId,
+            })) as any[],
+            { ignoreDuplicates: true },
+          );
+        } else {
+          for (const sId of initialShipmentIds) {
+            await this.shipmentLinkModel.findOrCreate({
+              where: { purchaseContractId: pc.id, shipmentId: sId },
+              defaults: { purchaseContractId: pc.id, shipmentId: sId } as any,
+            });
+          }
         }
       } else {
         await this.reallocateSalesContractShipments(salesContractId);
@@ -751,16 +782,18 @@ export class PurchaseContractService {
         { status: 'Executed', executionStatus: 'Pending' },
         { where: { id: initialShipmentIds } },
       );
-      for (const sId of initialShipmentIds) {
-        await this.shipmentService
-          .ensureExecutionRecordsForShipmentId(sId, userId)
-          .catch((err) => {
-            console.warn(
-              '[PurchaseContractService] ensureExecutionRecords failed:',
-              err?.message,
-            );
-          });
-      }
+      await Promise.all(
+        initialShipmentIds.map((sId) =>
+          this.shipmentService
+            .ensureExecutionRecordsForShipmentId(sId, userId)
+            .catch((err) => {
+              console.warn(
+                '[PurchaseContractService] ensureExecutionRecords failed:',
+                err?.message,
+              );
+            }),
+        ),
+      );
     }
 
     return pc;
@@ -775,19 +808,21 @@ export class PurchaseContractService {
   ): Promise<PurchaseContract> {
     const createdPc = await this.sequelize.transaction(async (t) => {
       let pc: PurchaseContract;
-      let salesContract: SalesContract | null = null;
-      let pcShipmentType: ShipmentType | null = null;
-      if (dto.shipmentTypeId) {
-        pcShipmentType = await ShipmentType.findOne({
-          where: { id: dto.shipmentTypeId, companyId: user?.companyId },
-        });
-      }
+      const [pcShipmentType, salesContract] = await Promise.all([
+        dto.shipmentTypeId
+          ? ShipmentType.findOne({
+              where: { id: dto.shipmentTypeId, companyId: user?.companyId },
+            })
+          : Promise.resolve(null),
+        dto.salesContractId
+          ? this.salesContractModel.findOne({
+              where: { id: dto.salesContractId, companyId: user?.companyId },
+              include: [{ model: ShipmentType, as: 'shipmentType' }],
+            })
+          : Promise.resolve(null),
+      ]);
 
       if (dto.salesContractId) {
-        salesContract = await this.salesContractModel.findOne({
-          where: { id: dto.salesContractId, companyId: user?.companyId },
-          include: [{ model: ShipmentType, as: 'shipmentType' }],
-        });
         if (!salesContract)
           throw new NotFoundException(
             'Sales Contract not found or does not belong to company',
@@ -925,22 +960,27 @@ export class PurchaseContractService {
       // Handle items if provided
       if (Array.isArray(dto.items) && dto.items.length > 0) {
         await this.itemModel.destroy({ where: { purchaseContractId: pc.id } });
-        for (const item of dto.items) {
-          await this.itemModel.create({
-            purchaseContractId: pc.id,
-            productId: item.productId || null,
-            productName: item.productName || null,
-            quantity: item.quantity != null ? Number(item.quantity) : null,
-            productQuality: item.productQuality || null,
-            packing: item.packing || null,
-            bagType: item.bagType || null,
-            bagSpec: item.bagSpec || null,
-            stitching: item.stitching || null,
-            marking: item.marking || null,
-            ratePerMt: item.ratePerMt != null ? Number(item.ratePerMt) : null,
-            totalAmount:
-              item.totalAmount != null ? Number(item.totalAmount) : null,
-          });
+        const itemPayloads = dto.items.map((item) => ({
+          purchaseContractId: pc.id,
+          productId: item.productId || null,
+          productName: item.productName || null,
+          quantity: item.quantity != null ? Number(item.quantity) : null,
+          productQuality: item.productQuality || null,
+          packing: item.packing || null,
+          bagType: item.bagType || null,
+          bagSpec: item.bagSpec || null,
+          stitching: item.stitching || null,
+          marking: item.marking || null,
+          ratePerMt: item.ratePerMt != null ? Number(item.ratePerMt) : null,
+          totalAmount:
+            item.totalAmount != null ? Number(item.totalAmount) : null,
+        }));
+        if (typeof (this.itemModel as any).bulkCreate === 'function') {
+          await this.itemModel.bulkCreate(itemPayloads as any);
+        } else {
+          for (const payload of itemPayloads) {
+            await this.itemModel.create(payload);
+          }
         }
       }
 
@@ -953,30 +993,42 @@ export class PurchaseContractService {
         await this.shipmentLinkModel.destroy({
           where: { purchaseContractId: pc.id },
         });
-        for (const alloc of dto.shipmentAllocations) {
-          if (alloc.shipmentId) {
-            await this.shipmentLinkModel.create({
-              purchaseContractId: pc.id,
-              shipmentId: Number(alloc.shipmentId),
-              purchaseContractItemId: alloc.purchaseContractItemId
-                ? Number(alloc.purchaseContractItemId)
+        const allocPayloads = dto.shipmentAllocations
+          .filter((alloc) => Boolean(alloc.shipmentId))
+          .map((alloc) => ({
+            purchaseContractId: pc.id,
+            shipmentId: Number(alloc.shipmentId),
+            purchaseContractItemId: alloc.purchaseContractItemId
+              ? Number(alloc.purchaseContractItemId)
+              : null,
+            allocatedQuantity:
+              alloc.allocatedQuantity != null
+                ? Number(alloc.allocatedQuantity)
                 : null,
-              allocatedQuantity:
-                alloc.allocatedQuantity != null
-                  ? Number(alloc.allocatedQuantity)
-                  : null,
-            });
+          }));
+        if (allocPayloads.length > 0) {
+          if (typeof (this.shipmentLinkModel as any).bulkCreate === 'function') {
+            await this.shipmentLinkModel.bulkCreate(allocPayloads as any);
+          } else {
+            for (const payload of allocPayloads) {
+              await this.shipmentLinkModel.create(payload);
+            }
           }
         }
       } else if (Array.isArray(dto.shipmentIds) && dto.shipmentIds.length > 0) {
         await this.shipmentLinkModel.destroy({
           where: { purchaseContractId: pc.id },
         });
-        for (const shipmentId of dto.shipmentIds) {
-          await this.shipmentLinkModel.create({
-            purchaseContractId: pc.id,
-            shipmentId: Number(shipmentId),
-          });
+        const linkPayloads = dto.shipmentIds.map((shipmentId) => ({
+          purchaseContractId: pc.id,
+          shipmentId: Number(shipmentId),
+        }));
+        if (typeof (this.shipmentLinkModel as any).bulkCreate === 'function') {
+          await this.shipmentLinkModel.bulkCreate(linkPayloads as any);
+        } else {
+          for (const payload of linkPayloads) {
+            await this.shipmentLinkModel.create(payload);
+          }
         }
       }
 
@@ -985,14 +1037,27 @@ export class PurchaseContractService {
         dto.requiredDocumentTypeIds &&
         dto.requiredDocumentTypeIds.length > 0
       ) {
-        for (const tdId of dto.requiredDocumentTypeIds) {
-          await this.docModel.findOrCreate({
-            where: { purchaseContractId: pc.id, tradeDocumentId: tdId },
-            defaults: {
+        const uniqueDocTypeIds = Array.from(
+          new Set(dto.requiredDocumentTypeIds),
+        );
+        if (typeof (this.docModel as any).bulkCreate === 'function') {
+          await this.docModel.bulkCreate(
+            uniqueDocTypeIds.map((tdId) => ({
               purchaseContractId: pc.id,
               tradeDocumentId: tdId,
-            } as any,
-          });
+            })) as any[],
+            { ignoreDuplicates: true },
+          );
+        } else {
+          for (const tdId of uniqueDocTypeIds) {
+            await this.docModel.findOrCreate({
+              where: { purchaseContractId: pc.id, tradeDocumentId: tdId },
+              defaults: {
+                purchaseContractId: pc.id,
+                tradeDocumentId: tdId,
+              } as any,
+            });
+          }
         }
       }
 
@@ -1598,9 +1663,12 @@ export class PurchaseContractService {
         }
       } else {
         // Automatically create a new Transport Management queue record on Save & Activate
-        await this.sequelize.query(
-          `CREATE SEQUENCE IF NOT EXISTS logistics_no_seq START 1;`,
-        );
+        if (!this.logisticsSeqEnsured) {
+          await this.sequelize.query(
+            `CREATE SEQUENCE IF NOT EXISTS logistics_no_seq START 1;`,
+          );
+          this.logisticsSeqEnsured = true;
+        }
         const [seqRes]: any = await this.sequelize.query(
           `SELECT nextval('logistics_no_seq')`,
           { type: QueryTypes.SELECT } as any,

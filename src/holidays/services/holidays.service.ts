@@ -493,40 +493,40 @@ export class HolidaysService {
     }
 
     const t = await this.holidayModel.sequelize.transaction();
-    const createdHolidays: Holiday[] = [];
+    let createdHolidays: Holiday[] = [];
     try {
+      // Validate conflicts sequentially using fast per-date check, then bulkCreate holidays & mappings
       for (const dateStr of dates) {
-        const singleDto = { ...dto, holidayDate: dateStr };
-        await this.validateConflict(clientId, singleDto, t);
+        await this.validateConflict(clientId, { ...dto, holidayDate: dateStr }, t);
+      }
 
-        const holiday = await this.holidayModel.create(
-          {
-            clientId,
-            title: dto.title,
-            holidayDate: dateStr as any,
-            holidayType: dto.holidayType,
-            description: dto.description || null,
-            isOptional: dto.isOptional || false,
-            isWeeklyOff: dto.isWeeklyOff || false,
-            isHalfDay: dto.isHalfDay || false,
-            halfDayStart: dto.halfDayStart || null,
-            halfDayEnd: dto.halfDayEnd || null,
-            createdBy: actor.userId,
-          },
-          { transaction: t },
-        );
+      createdHolidays = await this.holidayModel.bulkCreate(
+        dates.map((dateStr) => ({
+          clientId,
+          title: dto.title,
+          holidayDate: dateStr as any,
+          holidayType: dto.holidayType,
+          description: dto.description || null,
+          isOptional: dto.isOptional || false,
+          isWeeklyOff: dto.isWeeklyOff || false,
+          isHalfDay: dto.isHalfDay || false,
+          halfDayStart: dto.halfDayStart || null,
+          halfDayEnd: dto.halfDayEnd || null,
+          createdBy: actor.userId,
+        })),
+        { transaction: t, returning: true },
+      );
 
-        if (dto.companyIds && dto.companyIds.length > 0) {
-          const mappings = dto.companyIds.map((cId) => ({
-            holidayId: holiday.id,
-            companyId: cId,
-          }));
-          await this.holidayCompanyModel.bulkCreate(mappings, {
-            transaction: t,
-          });
+      if (dto.companyIds && dto.companyIds.length > 0 && createdHolidays.length > 0) {
+        const mappings: Array<{ holidayId: number; companyId: number }> = [];
+        for (const holiday of createdHolidays) {
+          for (const cId of dto.companyIds) {
+            mappings.push({ holidayId: holiday.id, companyId: cId });
+          }
         }
-
-        createdHolidays.push(holiday);
+        await this.holidayCompanyModel.bulkCreate(mappings, {
+          transaction: t,
+        });
       }
       await t.commit();
     } catch (err) {

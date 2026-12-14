@@ -251,30 +251,207 @@ export class AttendanceSummaryService {
     const lastDay = new Date(year, month, 0).getDate();
     const endStr = `${year}-${String(month).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
 
-    // Get holidays
-    const holidays = await this.holidayModel.findAll({
-      where: {
-        holidayDate: { [Op.between]: [startStr, endStr] },
-        isActive: true,
-      },
-      include: [
-        { model: HolidayCompany, where: { companyId }, required: true },
-      ],
-    });
-    const holidayDates = new Set(holidays.map((h) => h.holidayDate.toString()));
-
-    // Get leaves
-    const leaves = await this.leaveRequestModel.findAll({
-      where: {
-        employeeId,
-        status: LeaveRequestStatus.APPROVED,
-        [Op.or]: [
-          { fromDate: { [Op.between]: [startStr, endStr] } },
-          { toDate: { [Op.between]: [startStr, endStr] } },
-          { fromDate: { [Op.lte]: startStr }, toDate: { [Op.gte]: endStr } },
+    const [holidays, leaves, policy, loadedShift, records] = await Promise.all([
+      this.holidayModel.findAll({
+        where: {
+          holidayDate: { [Op.between]: [startStr, endStr] },
+          isActive: true,
+        },
+        include: [
+          { model: HolidayCompany, where: { companyId }, required: true },
         ],
-      },
+      }),
+      this.leaveRequestModel.findAll({
+        where: {
+          employeeId,
+          status: LeaveRequestStatus.APPROVED,
+          [Op.or]: [
+            { fromDate: { [Op.between]: [startStr, endStr] } },
+            { toDate: { [Op.between]: [startStr, endStr] } },
+            { fromDate: { [Op.lte]: startStr }, toDate: { [Op.gte]: endStr } },
+          ],
+        },
+      }),
+      this.policyModel.findOne({ where: { companyId } }),
+      employee.shiftId
+        ? this.shiftModel.findByPk(employee.shiftId)
+        : Promise.resolve(null),
+      this.recordModel.findAll({
+        where: {
+          companyId,
+          employeeId,
+          date: { [Op.between]: [startStr, endStr] },
+        },
+        include: [
+          Shift,
+          {
+            model: AttendanceLog,
+            as: 'logs',
+            required: false,
+          },
+        ],
+      }),
+    ]);
+
+    const holidayDates = new Set(holidays.map((h) => h.holidayDate.toString()));
+    return this.computeMonthlySummaryForEmployee({
+      employee,
+      year,
+      month,
+      lastDay,
+      todayDateStr,
+      minutesOfDay,
+      timezone,
+      holidayDates,
+      leaves,
+      policy,
+      shift: loadedShift,
+      records,
     });
+  }
+
+  async getBatchMonthlySummaries(
+    companyId: number,
+    employees: Employee[],
+    year: number,
+    month: number,
+  ): Promise<Map<number, { summary: AttendanceSummaryDto; days: AttendanceDayDto[] }>> {
+    const result = new Map<
+      number,
+      { summary: AttendanceSummaryDto; days: AttendanceDayDto[] }
+    >();
+    if (!employees || employees.length === 0) return result;
+
+    const employeeIds = employees.map((e) => e.id);
+    const shiftIds = Array.from(
+      new Set(employees.map((e) => e.shiftId).filter(Boolean) as number[]),
+    );
+    const startStr = `${year}-${String(month).padStart(2, '0')}-01`;
+    const lastDay = new Date(year, month, 0).getDate();
+    const endStr = `${year}-${String(month).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+
+    const [holidays, leaves, policy, shifts, records] = await Promise.all([
+      this.holidayModel.findAll({
+        where: {
+          holidayDate: { [Op.between]: [startStr, endStr] },
+          isActive: true,
+        },
+        include: [
+          { model: HolidayCompany, where: { companyId }, required: true },
+        ],
+      }),
+      this.leaveRequestModel.findAll({
+        where: {
+          employeeId: { [Op.in]: employeeIds },
+          status: LeaveRequestStatus.APPROVED,
+          [Op.or]: [
+            { fromDate: { [Op.between]: [startStr, endStr] } },
+            { toDate: { [Op.between]: [startStr, endStr] } },
+            { fromDate: { [Op.lte]: startStr }, toDate: { [Op.gte]: endStr } },
+          ],
+        },
+      }),
+      this.policyModel.findOne({ where: { companyId } }),
+      shiftIds.length > 0
+        ? this.shiftModel.findAll({ where: { id: { [Op.in]: shiftIds } } })
+        : Promise.resolve([]),
+      this.recordModel.findAll({
+        where: {
+          companyId,
+          employeeId: { [Op.in]: employeeIds },
+          date: { [Op.between]: [startStr, endStr] },
+        },
+        include: [
+          Shift,
+          {
+            model: AttendanceLog,
+            as: 'logs',
+            required: false,
+          },
+        ],
+      }),
+    ]);
+
+    const holidayDates = new Set(holidays.map((h) => h.holidayDate.toString()));
+    const shiftById = new Map(shifts.map((s) => [s.id, s]));
+    const leavesByEmp = new Map<number, LeaveRequest[]>();
+    for (const l of leaves) {
+      const list = leavesByEmp.get(l.employeeId) || [];
+      list.push(l);
+      leavesByEmp.set(l.employeeId, list);
+    }
+    const recordsByEmp = new Map<number, AttendanceRecord[]>();
+    for (const r of records) {
+      const list = recordsByEmp.get(r.employeeId) || [];
+      list.push(r);
+      recordsByEmp.set(r.employeeId, list);
+    }
+
+    const localTimeCache = new Map<
+      string,
+      { todayDateStr: string; minutesOfDay: number }
+    >();
+
+    for (const employee of employees) {
+      const timezone = employee.branch?.timezone || 'Asia/Kolkata';
+      let localTime = localTimeCache.get(timezone);
+      if (!localTime) {
+        const lt = this.helperService.getLocalTimeDetails(timezone);
+        localTime = { todayDateStr: lt.todayDateStr, minutesOfDay: lt.minutesOfDay };
+        localTimeCache.set(timezone, localTime);
+      }
+
+      result.set(
+        employee.id,
+        this.computeMonthlySummaryForEmployee({
+          employee,
+          year,
+          month,
+          lastDay,
+          todayDateStr: localTime.todayDateStr,
+          minutesOfDay: localTime.minutesOfDay,
+          timezone,
+          holidayDates,
+          leaves: leavesByEmp.get(employee.id) || [],
+          policy,
+          shift: employee.shiftId ? shiftById.get(employee.shiftId) || null : null,
+          records: recordsByEmp.get(employee.id) || [],
+        }),
+      );
+    }
+
+    return result;
+  }
+
+  private computeMonthlySummaryForEmployee(params: {
+    employee: Employee;
+    year: number;
+    month: number;
+    lastDay: number;
+    todayDateStr: string;
+    minutesOfDay: number;
+    timezone: string;
+    holidayDates: Set<string>;
+    leaves: LeaveRequest[];
+    policy: CompanyHrPolicy | null;
+    shift: any;
+    records: AttendanceRecord[];
+  }): { summary: AttendanceSummaryDto; days: AttendanceDayDto[] } {
+    const {
+      year,
+      month,
+      lastDay,
+      todayDateStr,
+      minutesOfDay,
+      timezone,
+      holidayDates,
+      leaves,
+      policy,
+      records,
+    } = params;
+
+    const startStr = `${year}-${String(month).padStart(2, '0')}-01`;
+    const endStr = `${year}-${String(month).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
 
     const leaveMap = new Map<string, LeaveRequest>();
     for (const leave of leaves) {
@@ -298,37 +475,12 @@ export class AttendanceSummaryService {
       }
     }
 
-    // Get HR Policy & shifts
-    const policy = await this.policyModel.findOne({ where: { companyId } });
     const defaultWeeklyOffDays = policy?.weeklyOffDays || [0, 6];
+    const shift = params.shift || {
+      weeklyOffDays: defaultWeeklyOffDays,
+      startTime: policy?.defaultShiftStartTime || '00:00',
+    };
 
-    let shift: any = null;
-    if (employee.shiftId) {
-      shift = await this.shiftModel.findByPk(employee.shiftId);
-    }
-    if (!shift) {
-      shift = {
-        weeklyOffDays: defaultWeeklyOffDays,
-        startTime: policy?.defaultShiftStartTime || '00:00',
-      };
-    }
-
-    // Get database attendance records
-    const records = await this.recordModel.findAll({
-      where: {
-        companyId,
-        employeeId,
-        date: { [Op.between]: [startStr, endStr] },
-      },
-      include: [
-        Shift,
-        {
-          model: AttendanceLog,
-          as: 'logs',
-          required: false,
-        },
-      ],
-    });
     const recordMap = new Map<string, AttendanceRecord>();
     for (const rec of records) {
       recordMap.set(rec.date, rec);

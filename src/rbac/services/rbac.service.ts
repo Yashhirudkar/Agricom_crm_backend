@@ -29,6 +29,10 @@ import { RolePermissionGroup } from '../models/role-permission-group.model';
 import { AppModule as AppModuleModel } from '../../system/models/app-module.model';
 import { ModuleResource } from '../../system/models/module-resource.model';
 import { ResourceAction } from '../../system/models/resource-action.model';
+import {
+  invalidateRbacPermissionsCache,
+  invalidateUserRbacCache,
+} from '../guards/permissions.guard';
 
 @Injectable()
 export class RbacService {
@@ -161,6 +165,8 @@ export class RbacService {
     });
 
     const updatedRole = await role.reload();
+    invalidateRbacPermissionsCache(dto.id);
+    invalidateUserRbacCache();
 
     const store = AuditContext.getStore();
     if (store && store.userId) {
@@ -193,6 +199,8 @@ export class RbacService {
     }
     const oldRecord = role.toJSON();
     await role.destroy();
+    invalidateRbacPermissionsCache(id);
+    invalidateUserRbacCache();
 
     const store = AuditContext.getStore();
     if (store && store.userId) {
@@ -312,17 +320,18 @@ export class RbacService {
   async assignRoleToUser(
     dto: AssignRoleToUserDto,
   ): Promise<{ message: string }> {
-    const user = await this.userModel.findByPk(dto.userId);
+    const [user, role, existing] = await Promise.all([
+      this.userModel.findByPk(dto.userId),
+      this.roleModel.findByPk(dto.roleId),
+      this.userRoleModel.findOne({
+        where: { userId: dto.userId, roleId: dto.roleId },
+        attributes: ['id'],
+      }),
+    ]);
     if (!user)
       throw new NotFoundException(`User with id ${dto.userId} not found`);
-
-    const role = await this.roleModel.findByPk(dto.roleId);
     if (!role)
       throw new NotFoundException(`Role with id ${dto.roleId} not found`);
-
-    const existing = await this.userRoleModel.findOne({
-      where: { userId: dto.userId, roleId: dto.roleId },
-    });
     if (existing) {
       throw new ConflictException(
         `Role "${role.name}" is already assigned to user "${user.email}"`,
@@ -333,6 +342,7 @@ export class RbacService {
       userId: dto.userId,
       roleId: dto.roleId,
     });
+    invalidateUserRbacCache(dto.userId);
 
     return {
       message: `Role "${role.name}" assigned to user "${user.email}" successfully`,
@@ -342,17 +352,17 @@ export class RbacService {
   async removeRoleFromUser(
     dto: RemoveRoleFromUserDto,
   ): Promise<{ message: string }> {
-    const user = await this.userModel.findByPk(dto.userId);
+    const [user, role, record] = await Promise.all([
+      this.userModel.findByPk(dto.userId),
+      this.roleModel.findByPk(dto.roleId),
+      this.userRoleModel.findOne({
+        where: { userId: dto.userId, roleId: dto.roleId },
+      }),
+    ]);
     if (!user)
       throw new NotFoundException(`User with id ${dto.userId} not found`);
-
-    const role = await this.roleModel.findByPk(dto.roleId);
     if (!role)
       throw new NotFoundException(`Role with id ${dto.roleId} not found`);
-
-    const record = await this.userRoleModel.findOne({
-      where: { userId: dto.userId, roleId: dto.roleId },
-    });
     if (!record) {
       throw new NotFoundException(
         `Role "${role.name}" is not assigned to user "${user.email}"`,
@@ -360,6 +370,7 @@ export class RbacService {
     }
 
     await record.destroy();
+    invalidateUserRbacCache(dto.userId);
     return {
       message: `Role "${role.name}" removed from user "${user.email}" successfully`,
     };
@@ -450,6 +461,7 @@ export class RbacService {
       }
 
       await t.commit();
+      invalidateRbacPermissionsCache(roleId);
     } catch (err) {
       await t.rollback();
       throw err;
@@ -703,25 +715,28 @@ export class RbacService {
    * for a specific role.
    */
   async getRolePermissionGroups(roleId: number) {
-    const role = await this.roleModel.findByPk(roleId);
+    const [role, groups, assignedPermRows, explicitGroupRows] =
+      await Promise.all([
+        this.roleModel.findByPk(roleId, { attributes: ['id'] }),
+        this.getPermissionGroups(),
+        this.roleActionPermissionModel.findAll({
+          where: { role_id: roleId },
+          attributes: ['resource_action_id'],
+          raw: true,
+        }),
+        this.rolePermissionGroupModel.findAll({
+          where: { role_id: roleId },
+          attributes: ['group_id'],
+          raw: true,
+        }),
+      ]);
     if (!role) {
       throw new NotFoundException(`Role with id ${roleId} not found`);
     }
 
-    const groups = await this.getPermissionGroups();
-
-    const assignedPermRows = await this.roleActionPermissionModel.findAll({
-      where: { role_id: roleId },
-      attributes: ['resource_action_id'],
-    });
     const assignedActionIds = new Set(
       assignedPermRows.map((r) => r.resource_action_id),
     );
-
-    const explicitGroupRows = await this.rolePermissionGroupModel.findAll({
-      where: { role_id: roleId },
-      attributes: ['group_id'],
-    });
     const explicitGroupIds = new Set(explicitGroupRows.map((r) => r.group_id));
 
     return groups.map((group) => {
@@ -843,6 +858,7 @@ export class RbacService {
       }
 
       await t.commit();
+      invalidateRbacPermissionsCache(roleId);
     } catch (err) {
       await t.rollback();
       throw err;
@@ -952,6 +968,7 @@ export class RbacService {
       }
 
       await t.commit();
+      invalidateRbacPermissionsCache(roleId);
     } catch (err) {
       await t.rollback();
       throw err;

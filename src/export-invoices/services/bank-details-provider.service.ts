@@ -60,6 +60,9 @@ export class BankDetailsProviderService implements IBankDetailsProvider {
     if (!key || !this.banksService) return null;
 
     try {
+      if (typeof (this.banksService as any).getBankOptionByKey === 'function') {
+        return await this.banksService.getBankOptionByKey(key, companyId);
+      }
       const all = await this.banksService.getBankOptions(undefined, companyId);
       const found = all.find((b) => b.key.toLowerCase() === key.toLowerCase());
       return found || null;

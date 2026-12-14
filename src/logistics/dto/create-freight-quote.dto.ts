@@ -11,6 +11,7 @@ import {
 } from 'class-validator';
 import { Type, Transform } from 'class-transformer';
 import { normalizeTruckCapacity } from '../../common/utils/truck-capacity.util';
+import { normalizeRoutePath } from '../utils/rail-freight-quote-sync.util';
 
 export class FreightQuoteChargeDto {
   @IsOptional()
@@ -189,6 +190,12 @@ export class CreateFreightQuoteDto {
   @IsOptional()
   @IsNumber()
   routeId?: number;
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  @Transform(({ value }) => normalizeRoutePath(value))
+  routePath?: string[] | null;
 
   @IsOptional()
   @IsNumber()

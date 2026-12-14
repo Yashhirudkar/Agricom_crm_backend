@@ -6,6 +6,7 @@ import {
   Inject,
   forwardRef,
   Optional,
+  OnModuleInit,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/sequelize';
 import { EventEmitter2 } from '@nestjs/event-emitter';
@@ -61,12 +62,37 @@ import {
   extractUniqueSiblingShipmentIds,
   findMatchingSiblingQuote,
   isRailOriginTransportMode,
+  normalizeRoutePath,
+  normalizeTransportModeToken,
+  resolveLogisticsTransportMode,
   stripRailSyncControlFields,
 } from '../utils/rail-freight-quote-sync.util';
 import { calculateConfirmedFreightAverages } from '../../sales-contracts/utils/confirmed-freight-average.util';
+import { InvoiceLockService } from '../../export-invoices/services/invoice-lock.service';
 
 @Injectable()
-export class LogisticsService {
+export class LogisticsService implements OnModuleInit {
+  private logisticsSeqEnsured = false;
+  private freightQuotesSeqEnsured = false;
+
+  private async ensureLogisticsSequence(transaction?: any): Promise<void> {
+    if (this.logisticsSeqEnsured) return;
+    await this.sequelize.query(
+      `CREATE SEQUENCE IF NOT EXISTS logistics_no_seq START 1;`,
+      transaction ? { transaction } : undefined,
+    );
+    this.logisticsSeqEnsured = true;
+  }
+
+  private async ensureFreightQuotesSequence(transaction?: any): Promise<void> {
+    if (this.freightQuotesSeqEnsured) return;
+    await this.sequelize.query(
+      `CREATE SEQUENCE IF NOT EXISTS freight_quotes_no_seq START 1;`,
+      transaction ? { transaction } : undefined,
+    );
+    this.freightQuotesSeqEnsured = true;
+  }
+
   constructor(
     @InjectModel(Logistics)
     private readonly logisticsModel: typeof Logistics,
@@ -104,7 +130,84 @@ export class LogisticsService {
     private readonly paymentTermModel?: typeof PaymentTerm,
     @Optional()
     private readonly eventEmitter?: EventEmitter2,
+    @Optional()
+    private readonly invoiceLockService?: InvoiceLockService,
   ) { }
+
+  private async resolveShipmentIdsForLogisticsLock(
+    logisticsId?: number | null,
+    explicitShipmentIds: Array<number | undefined | null> = [],
+  ): Promise<number[]> {
+    const idSet = new Set<number>(
+      explicitShipmentIds
+        .map((val) => Number(val))
+        .filter((id) => Number.isSafeInteger(id) && id > 0),
+    );
+    if (idSet.size === 0 && logisticsId && Number(logisticsId) > 0) {
+      const [linkedShipments, quotes] = await Promise.all([
+        typeof this.shipmentModel?.findAll === 'function'
+          ? this.shipmentModel.findAll({
+              where: { logisticsId: Number(logisticsId) },
+              attributes: ['id'],
+              raw: true,
+            })
+          : Promise.resolve([]),
+        typeof this.quoteModel?.findAll === 'function'
+          ? this.quoteModel.findAll({
+              where: { logisticsId: Number(logisticsId) },
+              attributes: ['shipmentId'],
+              raw: true,
+            })
+          : Promise.resolve([]),
+      ]);
+      for (const s of linkedShipments || []) {
+        if (s?.id) idSet.add(Number(s.id));
+      }
+      for (const q of quotes || []) {
+        if (q?.shipmentId) idSet.add(Number(q.shipmentId));
+      }
+    }
+    return Array.from(idSet);
+  }
+
+  private async assertFreightUnlockedByInvoice(params: {
+    logisticsId?: number | null;
+    shipmentIds?: Array<number | undefined | null>;
+    entityType: string;
+    entityId: number | null;
+    action: string;
+    user?: any;
+  }): Promise<void> {
+    if (!this.invoiceLockService) return;
+    const shipmentIds = await this.resolveShipmentIdsForLogisticsLock(
+      params.logisticsId,
+      params.shipmentIds || [],
+    );
+    if (shipmentIds.length === 0) return;
+    await this.invoiceLockService.assertUnlockedByInvoice({
+      shipmentIds,
+      module: 'logistics',
+      entityType: params.entityType,
+      entityId: params.entityId,
+      action: params.action,
+      errorMessage: 'Freight cannot be changed after Invoice generation.',
+      user: params.user,
+    });
+  }
+
+  async onModuleInit() {
+    if (typeof this.sequelize?.query !== 'function') return;
+    try {
+      await this.sequelize.query(
+        `ALTER TABLE "freight_quotes" ADD COLUMN IF NOT EXISTS "route_path" JSONB NULL;`,
+      );
+    } catch (error) {
+      console.warn(
+        '[LogisticsService] Skipped route_path column check:',
+        error instanceof Error ? error.message : error,
+      );
+    }
+  }
 
   private async resolvePaymentTerm(
     paymentTermId?: number,
@@ -137,10 +240,31 @@ export class LogisticsService {
             .replace(/[^A-Z0-9]+/g, '_')
             .replace(/^_+|_+$/g, '')
             .slice(0, 40) || 'PT';
+        const prefix = baseCode.slice(0, 35);
+        const existingCodes =
+          typeof termModel.findAll === 'function'
+            ? await termModel.findAll({
+                where: {
+                  [Op.or]: [
+                    { code: baseCode },
+                    { code: { [Op.like]: `${prefix}_%` } },
+                  ],
+                },
+                attributes: ['code'],
+                raw: true,
+              })
+            : null;
         let code = baseCode;
         let counter = 1;
-        while (await termModel.findOne({ where: { code } })) {
-          code = `${baseCode.slice(0, 35)}_${counter++}`;
+        if (Array.isArray(existingCodes)) {
+          const usedCodes = new Set(existingCodes.map((r: any) => r.code));
+          while (usedCodes.has(code)) {
+            code = `${prefix}_${counter++}`;
+          }
+        } else {
+          while (await termModel.findOne({ where: { code } })) {
+            code = `${prefix}_${counter++}`;
+          }
         }
         let creditDays = 0;
         const match = trimmed.match(/^(\d+)\s*days?/i);
@@ -222,6 +346,9 @@ export class LogisticsService {
       );
       await this.sequelize.query(
         `ALTER TABLE "freight_quotes" ADD COLUMN IF NOT EXISTS "payment_term_id" INTEGER;`,
+      );
+      await this.sequelize.query(
+        `ALTER TABLE "freight_quotes" ADD COLUMN IF NOT EXISTS "route_path" JSONB NULL;`,
       );
       await this.sequelize.query(
         `ALTER TABLE "freight_quotes" ALTER COLUMN "logistics_id" DROP NOT NULL;`,
@@ -412,7 +539,7 @@ export class LogisticsService {
         ]
         : [['createdAt', 'DESC']];
 
-    const { rows, count } = await this.enquiryModel.findAndCountAll({
+    const { rows } = await this.enquiryModel.findAndCountAll({
       where: whereEnquiry,
       include: [
         { model: Partner, as: 'partner', attributes: ['id', 'entityName'] },
@@ -433,11 +560,13 @@ export class LogisticsService {
           model: TransportDetail,
           as: 'transportDetails',
           required: false,
+          separate: true,
         },
         {
           model: EnquiryDestination,
           as: 'destinations',
-          attributes: ['destination'],
+          attributes: ['id', 'enquiryId', 'destination'],
+          separate: true,
         },
         {
           model: Logistics,
@@ -465,8 +594,6 @@ export class LogisticsService {
           ],
         },
       ],
-      distinct: true,
-      subQuery: false,
       order,
     });
 
@@ -716,12 +843,14 @@ export class LogisticsService {
           model: TransportDetail,
           as: 'transportDetails',
           required: false,
+          separate: true,
         },
         {
           model: EnquiryDestination,
           as: 'destinations',
-          attributes: ['destination'],
+          attributes: ['id', 'enquiryId', 'destination'],
           required: false,
+          separate: true,
         },
         {
           model: Logistics,
@@ -777,17 +906,40 @@ export class LogisticsService {
       if (reference) unresolvedReferences.add(reference);
     }
     const businessTransactionIdByReference = new Map<string, number>();
-    await Promise.all(
-      Array.from(unresolvedReferences).map(async (reference) => {
-        const transactionId = await resolveBusinessTransactionId(
-          reference,
-          companyId,
-        );
-        if (transactionId !== null && transactionId > 0) {
-          businessTransactionIdByReference.set(reference, transactionId);
+    if (unresolvedReferences.size > 0) {
+      const refs = Array.from(unresolvedReferences);
+      const btModel = this.sequelize.models.BusinessTransaction;
+      if (btModel && typeof btModel.findAll === 'function') {
+        const bts = await btModel.findAll({
+          where: {
+            businessReference: { [Op.in]: refs },
+            ...(companyId ? { companyId } : {}),
+          },
+          attributes: ['id', 'businessReference'],
+          raw: true,
+        });
+        for (const bt of bts as any[]) {
+          if (bt?.businessReference && bt?.id) {
+            businessTransactionIdByReference.set(
+              String(bt.businessReference).trim().toUpperCase(),
+              Number(bt.id),
+            );
+          }
         }
-      }),
-    );
+      } else {
+        await Promise.all(
+          refs.map(async (reference) => {
+            const transactionId = await resolveBusinessTransactionId(
+              reference,
+              companyId,
+            );
+            if (transactionId !== null && transactionId > 0) {
+              businessTransactionIdByReference.set(reference, transactionId);
+            }
+          }),
+        );
+      }
+    }
     for (const { plain } of queueRows) {
       const enquiryId = String(plain.id);
       if (businessTransactionIdByEnquiryId.has(enquiryId)) continue;
@@ -1034,6 +1186,7 @@ export class LogisticsService {
         st.name AS shipment_type_name,
         st.code AS purchase_shipment_type_code,
         COALESCE(log.transport_mode, sc.transport_mode, 'ROAD') AS transport_mode,
+        sc.origin_transport_mode AS sc_origin_transport_mode,
         bt.business_reference AS business_reference,
         sc.enquiry_id AS sc_enquiry_id,
         sc_st.code AS sales_shipment_type_code,
@@ -1181,7 +1334,12 @@ export class LogisticsService {
         origin,
         destination,
         incoterm,
-        shipmentMode: pc.transport_mode ? pc.transport_mode.toUpperCase() : 'ROAD',
+        shipmentMode: resolveLogisticsTransportMode({
+          salesContract: pc.sc_origin_transport_mode
+            ? { originTransportMode: pc.sc_origin_transport_mode }
+            : null,
+          currentTransportMode: pc.transport_mode || 'Road',
+        }).toUpperCase(),
         quantity: pc.quantity ? Number(pc.quantity) : 0,
         partner: {
           entityName: pc.seller_name || pc.buyer_name || '—',
@@ -1548,7 +1706,8 @@ export class LogisticsService {
     // ── 4. Transport Mode Filter ────────────────────────────────────────────
     const logisticsWhere: any = {};
     if (transportMode && transportMode !== 'All') {
-      logisticsWhere.transportMode = transportMode;
+      logisticsWhere.transportMode =
+        normalizeTransportModeToken(transportMode) || transportMode;
     }
 
     // ── 5. Origin & Destination Filters ─────────────────────────────────────
@@ -1833,7 +1992,8 @@ export class LogisticsService {
           {
             model: this.sequelize.models.FreightRoute,
             as: 'freightRoutes',
-            attributes: ['origin', 'destination'],
+            separate: true,
+            attributes: ['id', 'freightQuoteId', 'origin', 'destination'],
             required: false,
           },
           {
@@ -2296,10 +2456,7 @@ export class LogisticsService {
 
     if (!logistics) {
       // Auto-create workspace
-      await this.sequelize.query(
-        `CREATE SEQUENCE IF NOT EXISTS logistics_no_seq START 1;`,
-        { transaction: parentTransaction },
-      );
+      await this.ensureLogisticsSequence(parentTransaction);
       const [seqRes]: any = await this.sequelize.query(
         `SELECT nextval('logistics_no_seq')`,
         { type: QueryTypes.SELECT, transaction: parentTransaction } as any,
@@ -2312,9 +2469,10 @@ export class LogisticsService {
       const logisticsNumber = `LOG/${currentYear}/${String(nextVal).padStart(6, '0')}`;
 
       let mode = 'International';
-      let transportMode = 'Road';
-      if (enquiry.shipmentMode === 'SHIP') transportMode = 'Sea';
-      else if (enquiry.shipmentMode === 'RAIL') transportMode = 'Rail';
+      const transportMode = resolveLogisticsTransportMode({
+        salesContract: salesContract as any,
+        enquiry,
+      });
 
       logistics = await this.logisticsModel.create(
         {
@@ -2372,9 +2530,11 @@ export class LogisticsService {
         }
       }
 
-      let transportMode = logistics.transportMode || 'Road';
-      if (enquiry.shipmentMode === 'SHIP') transportMode = 'Sea';
-      else if (enquiry.shipmentMode === 'RAIL') transportMode = 'Rail';
+      const transportMode = resolveLogisticsTransportMode({
+        salesContract: salesContract as any,
+        enquiry,
+        currentTransportMode: logistics.transportMode || 'Road',
+      });
 
       await logistics.update(
         { mode, transportMode },
@@ -2739,13 +2899,17 @@ export class LogisticsService {
       (q: any) => Boolean(q.isAutoPreferred),
     );
     const clearedQuoteIds = new Set<number>();
-    for (const aq of autoPreferredQuotes) {
-      await updateQuoteRecord(aq, {
-        isPreferred: false,
-        isAutoPreferred: false,
-        isRejected: false,
-      });
-      clearedQuoteIds.add(Number(aq.id));
+    if (autoPreferredQuotes.length > 0) {
+      await Promise.all(
+        autoPreferredQuotes.map(async (aq: any) => {
+          await updateQuoteRecord(aq, {
+            isPreferred: false,
+            isAutoPreferred: false,
+            isRejected: false,
+          });
+          clearedQuoteIds.add(Number(aq.id));
+        }),
+      );
       changed = true;
     }
 
@@ -2827,6 +2991,7 @@ export class LogisticsService {
     companyId: number = 1,
     targetShipmentId?: number,
     workflowSource?: string,
+    options?: { preloadedShipment?: any; preloadedReadiness?: any },
   ) {
     let cleanEnquiryId = enquiryId
       ? String(enquiryId).replace(/^pc_/i, '').split('_')[0]
@@ -2837,25 +3002,29 @@ export class LogisticsService {
       );
 
     // Validate if targetShipmentId was requested: Transport is ONLY available when freight is required
-    let targetShipment: any = null;
-    let targetShipmentReadiness: any = null;
+    let targetShipment: any = options?.preloadedShipment ?? null;
+    let targetShipmentReadiness: any = options?.preloadedReadiness ?? null;
     if (targetShipmentId) {
-      targetShipment = await this.shipmentModel.findByPk(targetShipmentId, {
-        include: [
-          {
-            model: this.salesContractModel,
-            as: 'salesContract',
-            include: [{ model: this.sequelize.models.ShipmentType, as: 'shipmentType' }],
-          },
-        ],
-      });
+      if (!targetShipment) {
+        targetShipment = await this.shipmentModel.findByPk(targetShipmentId, {
+          include: [
+            {
+              model: this.salesContractModel,
+              as: 'salesContract',
+              include: [{ model: this.sequelize.models.ShipmentType, as: 'shipmentType' }],
+            },
+          ],
+        });
+      }
       if (!targetShipment) {
         throw new NotFoundException(
           `Selected shipment #${targetShipmentId} not found`,
         );
       }
-      targetShipmentReadiness =
-        await this.readinessService.evaluate(targetShipment);
+      if (!targetShipmentReadiness) {
+        targetShipmentReadiness =
+          await this.readinessService.evaluate(targetShipment);
+      }
       const isFreightReq = targetShipmentReadiness?.freightRequired ?? false;
       if (!isFreightReq) {
         throw new BadRequestException(
@@ -2986,14 +3155,16 @@ export class LogisticsService {
             {
               model: FreightQuote,
               as: 'quotes',
+              separate: true,
               ...quoteScope,
               include: [
                 { model: Partner, as: 'seller' },
-                { model: FreightQuoteCharge, as: 'charges' },
+                { model: FreightQuoteCharge, as: 'charges', separate: true },
                 {
                   model: FreightQuoteContainerRate,
                   as: 'containerRates',
-                  include: ['charges'],
+                  separate: true,
+                  include: [{ model: FreightQuoteCharge, as: 'charges', separate: true }],
                 },
               ],
             },
@@ -3003,19 +3174,28 @@ export class LogisticsService {
               ...quoteScope,
               include: [
                 { model: Partner, as: 'seller' },
-                { model: FreightQuoteCharge, as: 'charges' },
+                { model: FreightQuoteCharge, as: 'charges', separate: true },
                 {
                   model: FreightQuoteContainerRate,
                   as: 'containerRates',
-                  include: ['charges'],
+                  separate: true,
+                  include: [{ model: FreightQuoteCharge, as: 'charges', separate: true }],
                 },
               ],
             },
             {
               model: LogisticsRoute,
               as: 'routes',
+              separate: true,
             },
           ],
+        });
+
+        const effectiveSalesContract =
+          linkedSalesContract || targetShipment?.salesContract || null;
+        const resolvedPcTransportMode = resolveLogisticsTransportMode({
+          salesContract: effectiveSalesContract,
+          currentTransportMode: pcLogistics?.transportMode || 'Road',
         });
 
         if (!pcLogistics) {
@@ -3024,9 +3204,7 @@ export class LogisticsService {
               `Transport Management is not available for Purchase Contract #${pc.contract_number} because Freight is not required (Freight Required = NO).`,
             );
           }
-          await this.sequelize.query(
-            `CREATE SEQUENCE IF NOT EXISTS logistics_no_seq START 1;`,
-          );
+          await this.ensureLogisticsSequence();
           const [seqRes]: any = await this.sequelize.query(
             `SELECT nextval('logistics_no_seq')`,
             { type: QueryTypes.SELECT } as any,
@@ -3043,9 +3221,24 @@ export class LogisticsService {
             purchaseContractId: pc.id,
             businessTransactionId: pc.business_transaction_id ?? null,
             mode: 'Domestic',
-            transportMode: 'Road',
+            transportMode: resolvedPcTransportMode,
             status: 'Pending',
           });
+        } else if (
+          effectiveSalesContract &&
+          pcLogistics.transportMode !== resolvedPcTransportMode &&
+          resolvedPcTransportMode === 'Rail' &&
+          typeof (pcLogistics as any).update === 'function'
+        ) {
+          const existingQuotes = pcLogistics.quotes || [];
+          const hasConflictingNonRailQuote = existingQuotes.some(
+            (q: any) => Boolean(q?.truckType || q?.containerType),
+          );
+          if (!hasConflictingNonRailQuote) {
+            await (pcLogistics as any).update({
+              transportMode: resolvedPcTransportMode,
+            });
+          }
         }
 
         const loadingPoint =
@@ -3110,8 +3303,8 @@ export class LogisticsService {
               }),
             );
             if (reconciled) {
-              const refreshedShipment =
-                await this.shipmentModel.findByPk(targetShipmentId, {
+              const [refreshedShipment, refreshedPcLogistics] = await Promise.all([
+                this.shipmentModel.findByPk(targetShipmentId, {
                   include: [
                     {
                       model: this.salesContractModel,
@@ -3124,51 +3317,56 @@ export class LogisticsService {
                       ],
                     },
                   ],
-                });
+                }),
+                this.logisticsModel.findByPk(
+                  pcLogistics.id,
+                  {
+                    include: [
+                      {
+                        model: FreightQuote,
+                        as: 'quotes',
+                        separate: true,
+                        ...quoteScope,
+                        include: [
+                          { model: Partner, as: 'seller' },
+                          { model: FreightQuoteCharge, as: 'charges', separate: true },
+                          {
+                            model: FreightQuoteContainerRate,
+                            as: 'containerRates',
+                            separate: true,
+                            include: [{ model: FreightQuoteCharge, as: 'charges', separate: true }],
+                          },
+                        ],
+                      },
+                      {
+                        model: FreightQuote,
+                        as: 'selectedFreight',
+                        ...quoteScope,
+                        include: [
+                          { model: Partner, as: 'seller' },
+                          { model: FreightQuoteCharge, as: 'charges', separate: true },
+                          {
+                            model: FreightQuoteContainerRate,
+                            as: 'containerRates',
+                            separate: true,
+                            include: [{ model: FreightQuoteCharge, as: 'charges', separate: true }],
+                          },
+                        ],
+                      },
+                      {
+                        model: LogisticsRoute,
+                        as: 'routes',
+                        separate: true,
+                      },
+                    ],
+                  },
+                ),
+              ]);
               if (refreshedShipment) {
                 targetShipment = refreshedShipment;
                 targetShipmentReadiness =
                   await this.readinessService.evaluate(targetShipment);
               }
-              const refreshedPcLogistics = await this.logisticsModel.findByPk(
-                pcLogistics.id,
-                {
-                  include: [
-                    {
-                      model: FreightQuote,
-                      as: 'quotes',
-                      ...quoteScope,
-                      include: [
-                        { model: Partner, as: 'seller' },
-                        { model: FreightQuoteCharge, as: 'charges' },
-                        {
-                          model: FreightQuoteContainerRate,
-                          as: 'containerRates',
-                          include: ['charges'],
-                        },
-                      ],
-                    },
-                    {
-                      model: FreightQuote,
-                      as: 'selectedFreight',
-                      ...quoteScope,
-                      include: [
-                        { model: Partner, as: 'seller' },
-                        { model: FreightQuoteCharge, as: 'charges' },
-                        {
-                          model: FreightQuoteContainerRate,
-                          as: 'containerRates',
-                          include: ['charges'],
-                        },
-                      ],
-                    },
-                    {
-                      model: LogisticsRoute,
-                      as: 'routes',
-                    },
-                  ],
-                },
-              );
               if (refreshedPcLogistics) {
                 pcLogistics = refreshedPcLogistics;
                 pcLogistics.setDataValue('routes', routes);
@@ -3217,6 +3415,12 @@ export class LogisticsService {
             )
               ? Number(pcLogistics.selectedFreightId)
               : null);
+          const pcLockMap = this.invoiceLockService
+            ? await this.invoiceLockService.getLockedShipmentMap([
+                Number(targetShipment.id),
+              ])
+            : new Map();
+          const pcLockInfo = pcLockMap.get(Number(targetShipment.id));
           shipments = [
             {
               id: targetShipment.id,
@@ -3264,19 +3468,36 @@ export class LogisticsService {
               isExecuted: ['Executed', 'Dispatched', 'Completed'].includes(
                 targetShipment.status,
               ),
+              isLockedByInvoice: Boolean(pcLockInfo?.isLockedByInvoice),
+              lockedByInvoiceId: pcLockInfo?.lockedByInvoiceId ?? null,
+              lockedByInvoiceNumber: pcLockInfo?.lockedByInvoiceNumber ?? null,
+              lockedByInvoiceStatus: pcLockInfo?.lockedByInvoiceStatus ?? null,
             },
           ];
         }
 
+        const scForResponse = linkedSalesContract || targetShipment?.salesContract || null;
         return {
           enquiry: null,
           logistics: pcLogistics,
-          salesContract: null,
-          salesContractId: null,
-          salesContractNumber: null,
+          salesContract: scForResponse
+            ? typeof (scForResponse as any).toJSON === 'function'
+              ? (scForResponse as any).toJSON()
+              : scForResponse
+            : null,
+          salesContractId: scForResponse ? scForResponse.id : null,
+          salesContractNumber: scForResponse
+            ? scForResponse.contractNumber || null
+            : null,
           shipmentId: targetShipmentId || null,
           purchaseContract: initialPurchaseContract,
           shipments,
+          isLockedByInvoice: shipments.some((s) => Boolean(s.isLockedByInvoice)),
+          lockedByInvoiceId:
+            shipments.find((s) => s.lockedByInvoiceId)?.lockedByInvoiceId ?? null,
+          lockedByInvoiceNumber:
+            shipments.find((s) => s.lockedByInvoiceNumber)?.lockedByInvoiceNumber ??
+            null,
         };
       }
     }
@@ -3290,14 +3511,17 @@ export class LogisticsService {
         {
           model: FreightQuote,
           as: 'quotes',
+          separate: true,
+          order: [['createdAt', 'DESC']],
           ...quoteScope,
           include: [
             { model: Partner, as: 'seller' },
-            { model: FreightQuoteCharge, as: 'charges' },
+            { model: FreightQuoteCharge, as: 'charges', separate: true },
             {
               model: FreightQuoteContainerRate,
               as: 'containerRates',
-              include: ['charges'],
+              separate: true,
+              include: [{ model: FreightQuoteCharge, as: 'charges', separate: true }],
             },
           ],
         },
@@ -3307,30 +3531,28 @@ export class LogisticsService {
           ...quoteScope,
           include: [
             { model: Partner, as: 'seller' },
-            { model: FreightQuoteCharge, as: 'charges' },
+            { model: FreightQuoteCharge, as: 'charges', separate: true },
             {
               model: FreightQuoteContainerRate,
               as: 'containerRates',
-              include: ['charges'],
+              separate: true,
+              include: [{ model: FreightQuoteCharge, as: 'charges', separate: true }],
             },
           ],
         },
         {
           model: LogisticsRoute,
           as: 'routes',
+          separate: true,
         },
       ],
-      order: [[{ model: FreightQuote, as: 'quotes' }, 'createdAt', 'DESC']],
     });
 
     // Auto-create workspace if it doesn't exist
     if (!logistics) {
       logistics = await this.sequelize.transaction(async (transaction) => {
         // Generate LOG/YYYY/###### number via sequence
-        await this.sequelize.query(
-          `CREATE SEQUENCE IF NOT EXISTS logistics_no_seq START 1;`,
-          { transaction },
-        );
+        await this.ensureLogisticsSequence(transaction);
         const [seqRes]: any = await this.sequelize.query(
           `SELECT nextval('logistics_no_seq')`,
           { type: QueryTypes.SELECT, transaction } as any,
@@ -3376,10 +3598,6 @@ export class LogisticsService {
           }
         }
 
-        let transportMode = 'Road';
-        if (enquiry.shipmentMode === 'SHIP') transportMode = 'Sea';
-        else if (enquiry.shipmentMode === 'RAIL') transportMode = 'Rail';
-
         // Check Sales Contract if available for accurate trade type
         const scForMode = await this.findSalesContractForEnquiry(
           cleanEnquiryId,
@@ -3388,6 +3606,7 @@ export class LogisticsService {
             attributes: [
               'contractType',
               'originTransportMode',
+              'transportMode',
               'originCountry',
               'destinationCountry',
             ],
@@ -3405,15 +3624,12 @@ export class LogisticsService {
           ) {
             mode = 'International';
           }
-
-          if (scForMode.originTransportMode) {
-            const ot = scForMode.originTransportMode.toLowerCase();
-            if (ot === 'sea') transportMode = 'Sea';
-            else if (ot === 'rail') transportMode = 'Rail';
-            else if (ot === 'air') transportMode = 'Air';
-            else if (ot === 'road') transportMode = 'Road';
-          }
         }
+
+        const transportMode = resolveLogisticsTransportMode({
+          salesContract: scForMode || targetShipment?.salesContract,
+          enquiry,
+        });
 
         const createdLogistics = await this.logisticsModel.create(
           {
@@ -3721,6 +3937,26 @@ export class LogisticsService {
       enquiry.setDataValue('purchaseContract', purchaseContract);
     }
 
+    // Heal stale transportMode when Sales Contract / Enquiry explicitly specifies Rail / Wagon
+    const resolvedTransportMode = resolveLogisticsTransportMode({
+      salesContract: salesContract || targetShipment?.salesContract,
+      enquiry,
+      currentTransportMode: logistics.transportMode || 'Road',
+    });
+    if (
+      resolvedTransportMode === 'Rail' &&
+      logistics.transportMode !== 'Rail' &&
+      typeof (logistics as any).update === 'function'
+    ) {
+      const existingQuotes = (logistics as any).quotes || [];
+      const hasConflictingNonRailQuote = existingQuotes.some(
+        (q: any) => Boolean(q?.truckType || q?.containerType),
+      );
+      if (!hasConflictingNonRailQuote) {
+        await (logistics as any).update({ transportMode: 'Rail' });
+      }
+    }
+
     // ── Load All Shipments for this Purchase Contract / Sales Contract Deal ──
     const shipmentIdSet = new Set<number>();
     if (targetShipmentId) {
@@ -3955,6 +4191,24 @@ export class LogisticsService {
       });
     }
 
+    const enqLockMap =
+      this.invoiceLockService && shipmentsList.length > 0
+        ? await this.invoiceLockService.getLockedShipmentMap(
+            shipmentsList.map((s) => Number(s.id)).filter(Boolean),
+          )
+        : new Map();
+    for (const sItem of shipmentsList) {
+      const lockInfo = enqLockMap.get(Number(sItem.id));
+      sItem.isLockedByInvoice = Boolean(lockInfo?.isLockedByInvoice);
+      sItem.lockedByInvoiceId = lockInfo?.lockedByInvoiceId ?? null;
+      sItem.lockedByInvoiceNumber = lockInfo?.lockedByInvoiceNumber ?? null;
+      sItem.lockedByInvoiceStatus = lockInfo?.lockedByInvoiceStatus ?? null;
+    }
+
+    const isWorkspaceLockedByInvoice = shipmentsList.some((s) =>
+      Boolean(s.isLockedByInvoice),
+    );
+
     return {
       enquiry,
       logistics,
@@ -3964,6 +4218,13 @@ export class LogisticsService {
       shipmentId: targetShipmentId || shipmentId,
       purchaseContract,
       shipments: shipmentsList,
+      isLockedByInvoice: isWorkspaceLockedByInvoice,
+      lockedByInvoiceId:
+        shipmentsList.find((s) => s.lockedByInvoiceId)?.lockedByInvoiceId ??
+        null,
+      lockedByInvoiceNumber:
+        shipmentsList.find((s) => s.lockedByInvoiceNumber)
+          ?.lockedByInvoiceNumber ?? null,
     };
   }
 
@@ -3980,6 +4241,18 @@ export class LogisticsService {
     if (!logistics) {
       throw new NotFoundException('Logistics record not found');
     }
+
+    await this.assertFreightUnlockedByInvoice({
+      logisticsId,
+      shipmentIds: [
+        dto.shipmentId,
+        ...(Array.isArray(dto.syncShipmentIds) ? dto.syncShipmentIds : []),
+      ],
+      entityType: 'FreightQuote',
+      entityId: logisticsId,
+      action: 'CREATE_FREIGHT_QUOTE',
+      user,
+    });
 
     if (dto.sellerId) {
       const seller = await Partner.findOne({
@@ -4049,20 +4322,7 @@ export class LogisticsService {
       calculatedFreightAmountForSync = calculatedFreightAmount;
 
       // Generate FQ/YYYY/###### number via sequence
-      await this.sequelize.query(
-        `CREATE SEQUENCE IF NOT EXISTS freight_quotes_no_seq START 1;`,
-        { transaction },
-      );
-      const [seqRes]: any = await this.sequelize.query(
-        `SELECT nextval('freight_quotes_no_seq')`,
-        { type: QueryTypes.SELECT, transaction } as any,
-      );
-      const nextVal = parseInt(
-        seqRes?.nextval ?? seqRes?.[0]?.nextval ?? '1',
-        10,
-      );
-      const currentYear = new Date().getFullYear();
-      const quoteNumber = `FQ/${currentYear}/${String(nextVal).padStart(6, '0')}`;
+      const quoteNumber = await this.generateNextFreightQuoteNumber(transaction);
 
       const resolvedPt = await this.resolvePaymentTerm(
         dto.paymentTermId,
@@ -4090,9 +4350,13 @@ export class LogisticsService {
         existingShipmentQuotesCount === 0;
 
       const cleanDto = stripRailSyncControlFields(dto);
+      const normalizedRoutePath = normalizeRoutePath(dto.routePath);
       const quote = await this.quoteModel.create(
         {
           ...cleanDto,
+          ...(normalizedRoutePath !== undefined
+            ? { routePath: normalizedRoutePath }
+            : {}),
           origin: dto.origin || dto.loadingPoint || null,
           sellerId: dto.sellerId,
           freightAmount: calculatedFreightAmount,
@@ -4143,39 +4407,44 @@ export class LogisticsService {
         }
       }
 
-      // Persist container rates and their charges
+      // Persist container rates and their charges in batches
       if (dto.containerRates && dto.containerRates.length > 0) {
-        for (const cr of dto.containerRates) {
-          const crSum =
-            cr.charges?.reduce(
-              (sum, item) => sum + Number(item.amount || 0),
-              0,
-            ) || 0;
-          const createdCr = await this.containerRateModel.create(
-            {
-              quoteId: quote.id,
-              containerType: cr.containerType,
-              containerSize: cr.containerSize,
-              freightAmount: crSum,
-            },
-            { transaction },
-          );
-
-          if (cr.charges && cr.charges.length > 0) {
-            const chargeRows = cr.charges.map((c, idx) => ({
-              quoteId: quote.id,
-              containerRateId: createdCr.id,
-              chargeMasterId: c.chargeMasterId || null,
-              chargeName: c.chargeName,
-              amount: c.amount,
-              chargeDate: c.chargeDate || null,
-              remarks: c.remarks || null,
-              displayOrder: c.displayOrder ?? idx + 1,
-            }));
-            await this.quoteChargeModel.bulkCreate(chargeRows, {
-              transaction,
+        const createdRates = await this.containerRateModel.bulkCreate(
+          dto.containerRates.map((cr) => ({
+            quoteId: quote.id,
+            containerType: cr.containerType,
+            containerSize: cr.containerSize,
+            freightAmount:
+              cr.charges?.reduce(
+                (sum, item) => sum + Number(item.amount || 0),
+                0,
+              ) || 0,
+          })),
+          { returning: true, transaction },
+        );
+        const allChargeRows: any[] = [];
+        for (let rIdx = 0; rIdx < dto.containerRates.length; rIdx++) {
+          const cr = dto.containerRates[rIdx];
+          const createdCr = createdRates[rIdx];
+          if (createdCr && cr.charges && cr.charges.length > 0) {
+            cr.charges.forEach((c, idx) => {
+              allChargeRows.push({
+                quoteId: quote.id,
+                containerRateId: createdCr.id,
+                chargeMasterId: c.chargeMasterId || null,
+                chargeName: c.chargeName,
+                amount: c.amount,
+                chargeDate: c.chargeDate || null,
+                remarks: c.remarks || null,
+                displayOrder: c.displayOrder ?? idx + 1,
+              });
             });
           }
+        }
+        if (allChargeRows.length > 0) {
+          await this.quoteChargeModel.bulkCreate(allChargeRows, {
+            transaction,
+          });
         }
       } else if (dto.charges && dto.charges.length > 0) {
         // Legacy flat charges support
@@ -4382,20 +4651,7 @@ export class LogisticsService {
         }
       }
 
-      await this.sequelize.query(
-        `CREATE SEQUENCE IF NOT EXISTS freight_quotes_no_seq START 1;`,
-        { transaction },
-      );
-      const [seqRes]: any = await this.sequelize.query(
-        `SELECT nextval('freight_quotes_no_seq')`,
-        { type: QueryTypes.SELECT, transaction } as any,
-      );
-      const nextVal = parseInt(
-        seqRes?.nextval ?? seqRes?.[0]?.nextval ?? '1',
-        10,
-      );
-      const currentYear = new Date().getFullYear();
-      const quoteNumber = `FQ/${currentYear}/${String(nextVal).padStart(6, '0')}`;
+      const quoteNumber = await this.generateNextFreightQuoteNumber(transaction);
 
       const resolvedPt = await this.resolvePaymentTerm(
         dto.paymentTermId,
@@ -4404,9 +4660,13 @@ export class LogisticsService {
         companyId,
       );
 
+      const normalizedRoutePath = normalizeRoutePath(dto.routePath);
       const quote = await this.quoteModel.create(
         {
           ...dto,
+          ...(normalizedRoutePath !== undefined
+            ? { routePath: normalizedRoutePath }
+            : {}),
           origin: dto.origin || dto.loadingPoint || null,
           sellerId: dto.sellerId,
           freightAmount: calculatedFreightAmount,
@@ -4438,66 +4698,78 @@ export class LogisticsService {
       }
 
       if (hasRoutes) {
-        for (const routeDto of dto.freightRoutes) {
-          const route = await this.sequelize.models.FreightRoute.create(
-            {
+        const createdRoutes: any[] =
+          await this.sequelize.models.FreightRoute.bulkCreate(
+            dto.freightRoutes.map((routeDto) => ({
               quoteId: quote.id,
               origin: routeDto.origin,
               destination: routeDto.destination,
-            } as any,
+            })) as any,
+            { returning: true, transaction },
+          );
+        const allRateRows: any[] = [];
+        for (let i = 0; i < dto.freightRoutes.length; i++) {
+          const routeDto = dto.freightRoutes[i];
+          const route = createdRoutes[i];
+          if (route && routeDto.rates && routeDto.rates.length > 0) {
+            for (const r of routeDto.rates) {
+              allRateRows.push({
+                routeId: route.id,
+                partnerId: r.partnerId,
+                equipment: r.equipment || null,
+                transitDays: r.transitDays || 0,
+                currency: r.currency || 'INR',
+                amount: r.amount,
+                validTill: r.validTill || null,
+                status: r.status || 'Active',
+              });
+            }
+          }
+        }
+        if (allRateRows.length > 0) {
+          await this.sequelize.models.FreightRate.bulkCreate(
+            allRateRows as any,
             { transaction },
           );
-
-          if (routeDto.rates && routeDto.rates.length > 0) {
-            const rateRows = routeDto.rates.map((r) => ({
-              routeId: (route as any).id,
-              partnerId: r.partnerId,
-              equipment: r.equipment || null,
-              transitDays: r.transitDays || 0,
-              currency: r.currency || 'INR',
-              amount: r.amount,
-              validTill: r.validTill || null,
-              status: r.status || 'Active',
-            }));
-            await this.sequelize.models.FreightRate.bulkCreate(
-              rateRows as any,
-              { transaction },
-            );
-          }
         }
       } else {
         if (dto.containerRates && dto.containerRates.length > 0) {
-          for (const cr of dto.containerRates) {
-            const crSum =
-              cr.charges?.reduce(
-                (sum, item) => sum + Number(item.amount || 0),
-                0,
-              ) || 0;
-            const createdCr = await this.containerRateModel.create(
-              {
-                quoteId: quote.id,
-                containerType: cr.containerType,
-                containerSize: cr.containerSize,
-                freightAmount: crSum,
-              },
-              { transaction },
-            );
-
-            if (cr.charges && cr.charges.length > 0) {
-              const chargeRows = cr.charges.map((c, idx) => ({
-                quoteId: quote.id,
-                containerRateId: createdCr.id,
-                chargeMasterId: c.chargeMasterId || null,
-                chargeName: c.chargeName,
-                amount: c.amount,
-                chargeDate: c.chargeDate || null,
-                remarks: c.remarks || null,
-                displayOrder: c.displayOrder ?? idx + 1,
-              }));
-              await this.quoteChargeModel.bulkCreate(chargeRows, {
-                transaction,
+          const createdRates = await this.containerRateModel.bulkCreate(
+            dto.containerRates.map((cr) => ({
+              quoteId: quote.id,
+              containerType: cr.containerType,
+              containerSize: cr.containerSize,
+              freightAmount:
+                cr.charges?.reduce(
+                  (sum, item) => sum + Number(item.amount || 0),
+                  0,
+                ) || 0,
+            })),
+            { returning: true, transaction },
+          );
+          const allChargeRows: any[] = [];
+          for (let rIdx = 0; rIdx < dto.containerRates.length; rIdx++) {
+            const cr = dto.containerRates[rIdx];
+            const createdCr = createdRates[rIdx];
+            if (createdCr && cr.charges && cr.charges.length > 0) {
+              cr.charges.forEach((c, idx) => {
+                allChargeRows.push({
+                  quoteId: quote.id,
+                  containerRateId: createdCr.id,
+                  chargeMasterId: c.chargeMasterId || null,
+                  chargeName: c.chargeName,
+                  amount: c.amount,
+                  chargeDate: c.chargeDate || null,
+                  remarks: c.remarks || null,
+                  displayOrder: c.displayOrder ?? idx + 1,
+                });
               });
             }
+          }
+          if (allChargeRows.length > 0) {
+            await this.quoteChargeModel.bulkCreate(allChargeRows, {
+              transaction,
+            });
           }
         } else if (dto.charges && dto.charges.length > 0) {
           const chargeRows = dto.charges.map((c, idx) => ({
@@ -4834,6 +5106,19 @@ export class LogisticsService {
       throw new NotFoundException('Freight quote not found');
     }
 
+    await this.assertFreightUnlockedByInvoice({
+      logisticsId,
+      shipmentIds: [
+        quote.shipmentId,
+        dto.shipmentId,
+        ...(Array.isArray(dto.syncShipmentIds) ? dto.syncShipmentIds : []),
+      ],
+      entityType: 'FreightQuote',
+      entityId: quoteId,
+      action: 'UPDATE_FREIGHT_QUOTE',
+      user,
+    });
+
     const logistics = await this.logisticsModel.findByPk(logisticsId);
     const isFinalized = await this.isFreightQuoteFinalized(quote, logistics);
     const access = assertCanModifyRecord({
@@ -4979,8 +5264,12 @@ export class LogisticsService {
       resolvedPaymentTermForSync = resolvedPt;
 
       const cleanDto = stripRailSyncControlFields(dto);
+      const normalizedRoutePath = normalizeRoutePath(dto.routePath);
       const updatePayload: any = {
         ...cleanDto,
+        ...(normalizedRoutePath !== undefined
+          ? { routePath: normalizedRoutePath }
+          : {}),
         freightAmount: calculatedFreightAmount,
         version: newVersion,
         updatedBy: user?.userId,
@@ -5141,10 +5430,7 @@ export class LogisticsService {
   }
 
   private async generateNextFreightQuoteNumber(transaction: any): Promise<string> {
-    await this.sequelize.query(
-      `CREATE SEQUENCE IF NOT EXISTS freight_quotes_no_seq START 1;`,
-      { transaction },
-    );
+    await this.ensureFreightQuotesSequence(transaction);
     const [seqRes]: any = await this.sequelize.query(
       `SELECT nextval('freight_quotes_no_seq')`,
       { type: QueryTypes.SELECT, transaction } as any,
@@ -5578,6 +5864,21 @@ export class LogisticsService {
 
           await matchingQuote.update(updatePayload as any, { transaction });
 
+          if (matchingQuote.isPreferred) {
+            const updatedFreightTotal =
+              calculatedFreightAmount +
+              Number(dto.fuelCharges ?? matchingQuote.fuelCharges ?? 0) +
+              Number(dto.additionalCharges ?? matchingQuote.additionalCharges ?? 0);
+            await destShipment.update(
+              {
+                freight: updatedFreightTotal,
+                selectedFreightId: matchingQuote.id,
+                freightAllocationStatus: 'Yes',
+              },
+              { transaction },
+            );
+          }
+
           await this.quoteChargeModel.destroy({
             where: { quoteId: matchingQuote.id },
             transaction,
@@ -5698,6 +5999,15 @@ export class LogisticsService {
       throw new NotFoundException('Freight quote not found');
     }
 
+    await this.assertFreightUnlockedByInvoice({
+      logisticsId,
+      shipmentIds: [quote.shipmentId, shipmentId],
+      entityType: 'FreightQuote',
+      entityId: quoteId,
+      action: 'DELETE_FREIGHT_QUOTE',
+      user,
+    });
+
     const logistics = await this.logisticsModel.findByPk(logisticsId);
     const isFinalized = await this.isFreightQuoteFinalized(quote, logistics);
     assertCanModifyRecord({
@@ -5797,6 +6107,15 @@ export class LogisticsService {
     if (!logistics) {
       throw new NotFoundException('Logistics record not found');
     }
+
+    await this.assertFreightUnlockedByInvoice({
+      logisticsId,
+      shipmentIds: [quote.shipmentId, shipmentId],
+      entityType: 'FreightQuote',
+      entityId: quoteId,
+      action: 'SET_PREFERRED_QUOTE',
+      user,
+    });
 
     const alreadyHasPreferred = quote.shipmentId
       ? (await this.quoteModel.count({
@@ -5917,6 +6236,15 @@ export class LogisticsService {
           { transaction },
         );
 
+        await this.shipmentModel.update(
+          {
+            freight: this.computeQuoteTotalAmount(quote),
+            logisticsId,
+            selectedFreightId: quote.id,
+            freightAllocationStatus: 'Yes',
+          },
+          { where: { logisticsId }, transaction },
+        );
       }
 
       await this.logisticsModel.update(
@@ -5983,6 +6311,15 @@ export class LogisticsService {
       throw new NotFoundException('Logistics record not found');
     }
 
+    await this.assertFreightUnlockedByInvoice({
+      logisticsId,
+      shipmentIds: [],
+      entityType: 'Logistics',
+      entityId: logisticsId,
+      action: 'UPDATE_LOGISTICS_STATUS',
+      user,
+    });
+
     if (isTransportAllocationComplete(logistics.status)) {
       assertCanModifyRecord({
         isCompleted: true,
@@ -6025,7 +6362,16 @@ export class LogisticsService {
 
     await this.sequelize.transaction(async (transaction) => {
       const oldStatus = logistics.status;
-      const updates: any = { ...dto, updatedBy: user?.userId };
+      const normalizedTransportMode = dto.transportMode
+        ? normalizeTransportModeToken(dto.transportMode) || dto.transportMode
+        : undefined;
+      const updates: any = {
+        ...dto,
+        ...(normalizedTransportMode !== undefined
+          ? { transportMode: normalizedTransportMode }
+          : {}),
+        updatedBy: user?.userId,
+      };
 
       await logistics.update(updates, { transaction });
 
@@ -6033,19 +6379,22 @@ export class LogisticsService {
         await assignedShipment.update(
           {
             logisticsId,
+            ...(completesAllocation && selectedQuote?.id
+              ? { selectedFreightId: selectedQuote.id }
+              : {}),
             freightAllocationStatus: completesAllocation ? 'Yes' : 'No',
           },
           { transaction },
         );
       }
 
-      if (dto.transportMode && logistics.enquiryId) {
+      if (normalizedTransportMode && logistics.enquiryId) {
         const modeMap: Record<string, string> = {
           Sea: 'SHIP',
           Road: 'ROAD',
           Rail: 'RAIL',
         };
-        const mappedMode = modeMap[dto.transportMode];
+        const mappedMode = modeMap[normalizedTransportMode];
         if (mappedMode) {
           await this.enquiryModel.update(
             { shipmentMode: mappedMode as any },
@@ -6178,6 +6527,7 @@ export class LogisticsService {
             logistics.businessTransactionId ??
             null,
           logisticsId: logistics.id,
+          selectedFreightId: quote.id,
           shipmentDate,
           quantity,
           ratePerMt: 0,
@@ -6189,17 +6539,16 @@ export class LogisticsService {
           shipmentReference: logistics.logisticsNumber,
           status: 'Scheduled',
           freightRequired,
-          freightAllocationStatus: 'No',
+          freightAllocationStatus: 'Yes',
         },
         { transaction },
       );
 
-      await quote.update({ shipmentId: shipment.id }, { transaction });
-      await shipment.update({ freightAllocationStatus: 'Yes' }, { transaction });
-
-      // Advance logistics status to Shipment Created
       const oldStatus = logistics.status;
-      await logistics.update({ status: 'Shipment Created' }, { transaction });
+      await Promise.all([
+        quote.update({ shipmentId: shipment.id }, { transaction }),
+        logistics.update({ status: 'Shipment Created' }, { transaction }),
+      ]);
 
       // Write timelines logs
       await this.auditService.writeLog({
@@ -6355,12 +6704,10 @@ export class LogisticsService {
   // ─────────────────────────────────────────────────────────────────────────────
 
   async getActivities(logisticsId: number) {
-    const logs = await this.auditService.getLogs({
+    const filteredLogs = await this.auditService.getLogs({
       entityType: 'Logistics',
+      entityId: logisticsId,
     });
-
-    // Filter by entityId since getLogs only supports client-level filter, or we filter manually
-    const filteredLogs = logs.filter((l) => l.entityId === logisticsId);
 
     // Format logs for frontend timeline display
     return filteredLogs.map((log) => ({
@@ -6412,6 +6759,16 @@ export class LogisticsService {
         {
           model: this.salesContractModel,
           as: 'salesContract',
+          ...(this.sequelize?.models?.ShipmentType
+            ? {
+                include: [
+                  {
+                    model: this.sequelize.models.ShipmentType,
+                    as: 'shipmentType',
+                  },
+                ],
+              }
+            : {}),
         },
       ],
     });
@@ -6441,6 +6798,7 @@ export class LogisticsService {
         companyId,
         shipmentId,
         workflowSource,
+        { preloadedShipment: shipment, preloadedReadiness: readiness },
       );
       return {
         ...details,
@@ -6484,6 +6842,7 @@ export class LogisticsService {
       companyId,
       shipmentId,
       workflowSource,
+      { preloadedShipment: shipment, preloadedReadiness: readiness },
     );
     return {
       ...details,

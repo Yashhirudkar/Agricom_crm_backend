@@ -4,15 +4,18 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/sequelize';
-import { Op, fn, col } from 'sequelize';
+import { Op, QueryTypes } from 'sequelize';
 import { ShippingLine } from './shipping-line.model';
 import { Port, PortShippingLine } from '../port/port.model';
 import { CreateShippingLineDto } from './dto/create-shipping-line.dto';
 import { UpdateShippingLineDto } from './dto/update-shipping-line.dto';
 import { QueryShippingLineDto } from './dto/query-shipping-line.dto';
+import { TtlCache } from '../../common/utils/ttl-cache';
 
 @Injectable()
 export class ShippingLineService {
+  private readonly listCache = new TtlCache<any>(120_000, 100);
+
   constructor(
     @InjectModel(ShippingLine)
     private readonly shippingLineModel: typeof ShippingLine,
@@ -21,6 +24,16 @@ export class ShippingLineService {
   ) {}
 
   async findAll(query: QueryShippingLineDto) {
+    const page = query.page ? Math.max(1, parseInt(query.page)) : 1;
+    const limit = query.limit ? Math.max(1, parseInt(query.limit)) : 50;
+    const cacheKey = !query.search
+      ? `list:${query.isActive ?? 'all'}:${page}:${limit}`
+      : null;
+    if (cacheKey) {
+      const cached = this.listCache.get(cacheKey);
+      if (cached) return cached;
+    }
+
     const where: any = {};
 
     if (
@@ -40,31 +53,38 @@ export class ShippingLineService {
       ];
     }
 
-    const page = query.page ? Math.max(1, parseInt(query.page)) : 1;
-    const limit = query.limit ? Math.max(1, parseInt(query.limit)) : 50;
     const offset = (page - 1) * limit;
 
-    const { count, rows } = await this.shippingLineModel.findAndCountAll({
-      where,
-      order: [['lineName', 'ASC']],
-      limit,
-      offset,
-      distinct: true,
-      include: [
-        {
-          model: PortShippingLine,
-          as: 'portMappings',
-          attributes: ['id', 'portId'],
-          include: [
-            {
-              model: Port,
-              as: 'port',
-              attributes: ['id', 'portName', 'portType', 'countryId'],
-            },
-          ],
-        },
-      ],
-    });
+    const [{ count, rows }, statsRows] = await Promise.all([
+      this.shippingLineModel.findAndCountAll({
+        where,
+        order: [['lineName', 'ASC']],
+        limit,
+        offset,
+        distinct: true,
+        include: [
+          {
+            model: PortShippingLine,
+            as: 'portMappings',
+            attributes: ['id', 'portId'],
+            include: [
+              {
+                model: Port,
+                as: 'port',
+                attributes: ['id', 'portName', 'portType', 'countryId'],
+              },
+            ],
+          },
+        ],
+      }),
+      this.shippingLineModel.sequelize.query<{
+        total: string | number;
+        active: string | number;
+      }>(
+        `SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE is_active = true) AS active FROM shipping_lines`,
+        { type: QueryTypes.SELECT },
+      ),
+    ]);
 
     const items = rows.map((r: any) => {
       const json = r.toJSON();
@@ -80,13 +100,10 @@ export class ShippingLineService {
       };
     });
 
-    // Compute stats
-    const totalCount = await this.shippingLineModel.count();
-    const activeCount = await this.shippingLineModel.count({
-      where: { isActive: true },
-    });
+    const totalCount = Number(statsRows[0]?.total || 0);
+    const activeCount = Number(statsRows[0]?.active || 0);
 
-    return {
+    const result = {
       data: items,
       total: count,
       page,
@@ -98,6 +115,10 @@ export class ShippingLineService {
         inactive: totalCount - activeCount,
       },
     };
+    if (cacheKey) {
+      this.listCache.set(cacheKey, result);
+    }
+    return result;
   }
 
   async findOne(id: number) {
@@ -168,7 +189,7 @@ export class ShippingLineService {
             ? dto.isActive
             : true,
     });
-
+    this.listCache.clear();
     return created;
   }
 
@@ -214,6 +235,7 @@ export class ShippingLineService {
     }
 
     await item.save();
+    this.listCache.clear();
     return item;
   }
 
@@ -224,6 +246,7 @@ export class ShippingLineService {
     }
     item.isActive = !item.isActive;
     await item.save();
+    this.listCache.clear();
     return item;
   }
 
@@ -236,6 +259,7 @@ export class ShippingLineService {
     // Deleting shipping line removes relations (ON DELETE CASCADE in DB) but does not delete ports
     await this.portShippingLineModel.destroy({ where: { shippingLineId: id } });
     await item.destroy();
+    this.listCache.clear();
 
     return {
       success: true,

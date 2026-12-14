@@ -172,6 +172,13 @@ export class SalesContract extends BusinessReferenceEntity<SalesContract> {
   @BelongsTo(() => PaymentTerm)
   declare paymentTerm: PaymentTerm;
 
+  @AllowNull(true)
+  @Column({ field: 'advance_percentage', type: DataType.DECIMAL(6, 2) })
+  declare advancePercentage: number | null;
+
+  @Column({ type: DataType.VIRTUAL })
+  declare generateProformaInvoice?: boolean;
+
   @AllowNull(false)
   @Column({ field: 'origin_country', type: DataType.STRING(150) })
   declare originCountry: string;

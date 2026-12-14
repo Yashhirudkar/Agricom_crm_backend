@@ -9,6 +9,9 @@ import { PackingListsModule } from './packing-lists/packing-lists.module';
 import { PackingList } from './packing-lists/models/packing-list.model';
 import { PackingListSequence } from './packing-lists/models/packing-list-sequence.model';
 import { PackingListStuffingGroup } from './packing-lists/models/packing-list-stuffing-group.model';
+import { ProformaInvoicesModule } from './proforma-invoices/proforma-invoices.module';
+import { ProformaInvoice } from './proforma-invoices/models/proforma-invoice.model';
+import { ProformaInvoiceSequence } from './proforma-invoices/models/proforma-invoice-sequence.model';
 import { DomesticBank } from './banks/models/domestic-bank.model';
 import { NostroBank } from './banks/models/nostro-bank.model';
 import { CurrencyAccount } from './banks/models/currency-account.model';
@@ -242,6 +245,13 @@ import {
           username: configService.get<string>('DB_USERNAME'),
           password: configService.get<string>('DB_PASSWORD'),
           database: configService.get<string>('DB_NAME'),
+          pool: {
+            max: 20,
+            min: 2,
+            acquire: 30000,
+            idle: 10000,
+            evict: 1000,
+          },
           models: [
             Client,
             Company,
@@ -390,6 +400,8 @@ import {
             PackingList,
             PackingListSequence,
             PackingListStuffingGroup,
+            ProformaInvoice,
+            ProformaInvoiceSequence,
             DomesticBank,
             NostroBank,
             CurrencyAccount,
@@ -481,6 +493,7 @@ import {
     ExchangeRateModule,
     ExportInvoicesModule,
     PackingListsModule,
+    ProformaInvoicesModule,
     BanksModule,
   ],
   providers: [

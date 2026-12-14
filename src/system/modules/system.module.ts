@@ -1,3 +1,4 @@
+import { DiscoveryModule } from '@nestjs/core';
 import { Module } from '@nestjs/common';
 import { SequelizeModule } from '@nestjs/sequelize';
 
@@ -22,9 +23,12 @@ import { Client } from '../../clients/models/client.model';
 import { ClientActionAccess } from '../../clients/models/client-action-access.model';
 import { OptionsController } from '../controllers/options.controller';
 import { OptionsService } from '../services/options.service';
+import { ErpMetadataController } from '../controllers/erp-metadata.controller';
+import { ErpMetadataService } from '../services/erp-metadata.service';
 
 @Module({
   imports: [
+    DiscoveryModule,
     SequelizeModule.forFeature([
       SidebarFolder,
       SidebarItem,
@@ -44,6 +48,7 @@ import { OptionsService } from '../services/options.service';
     SidebarController,
     MatrixBuilderController,
     OptionsController,
+    ErpMetadataController,
   ],
   providers: [
     SystemService,
@@ -52,6 +57,7 @@ import { OptionsService } from '../services/options.service';
     SystemAuditService,
     SidebarSeederService,
     OptionsService,
+    ErpMetadataService,
   ],
   exports: [
     SystemService,
@@ -59,6 +65,7 @@ import { OptionsService } from '../services/options.service';
     MatrixBuilderService,
     SystemAuditService,
     OptionsService,
+    ErpMetadataService,
   ],
 })
 export class SystemModule {}

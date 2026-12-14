@@ -29,47 +29,47 @@ export class ChatAnalyticsService {
     const sinceDate = new Date();
     sinceDate.setDate(sinceDate.getDate() - days);
 
-    const totalConversations = await this.conversationRepository.count({
-      where: { companyId, isArchived: false },
-    });
-
-    const totalMessages = await this.messageRepository.count({
-      include: [
-        {
-          model: Conversation,
-          as: 'conversation',
-          where: { companyId },
-          attributes: [],
+    const [totalConversations, totalMessages, activeUsersCount] = await Promise.all([
+      this.conversationRepository.count({
+        where: { companyId, isArchived: false },
+      }),
+      this.messageRepository.count({
+        include: [
+          {
+            model: Conversation,
+            as: 'conversation',
+            where: { companyId },
+            attributes: [],
+          },
+        ],
+        where: {
+          createdAt: { [Op.gte]: sinceDate },
+          isDeleted: false,
         },
-      ],
-      where: {
-        createdAt: { [Op.gte]: sinceDate },
-        isDeleted: false,
-      },
-    });
-
-    const activeUsersResult = await this.messageRepository.findAll({
-      attributes: [[fn('DISTINCT', col('senderId')), 'senderId']],
-      include: [
-        {
-          model: Conversation,
-          as: 'conversation',
-          where: { companyId },
-          attributes: [],
+      }),
+      this.messageRepository.count({
+        distinct: true,
+        col: 'senderId',
+        include: [
+          {
+            model: Conversation,
+            as: 'conversation',
+            where: { companyId },
+            attributes: [],
+          },
+        ],
+        where: {
+          createdAt: { [Op.gte]: sinceDate },
+          senderId: { [Op.ne]: null },
         },
-      ],
-      where: {
-        createdAt: { [Op.gte]: sinceDate },
-        senderId: { [Op.ne]: null },
-      },
-      raw: true,
-    });
+      }),
+    ]);
 
     return {
       periodDays: days,
       totalChannels: totalConversations,
       totalMessagesSent: totalMessages,
-      activeUsersCount: activeUsersResult.length,
+      activeUsersCount,
     };
   }
 

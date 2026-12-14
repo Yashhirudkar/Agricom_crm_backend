@@ -57,22 +57,25 @@ export class FollowUpSchedulerService {
         `Found ${followUps.length} follow-ups scheduled for today. Processing reminders...`,
       );
 
+      const followUpIds = followUps.map((f) => f.id);
+      const existingNotifications = await this.notificationModel.findAll({
+        where: {
+          type: 'FOLLOW_UP',
+          referenceType: 'partner_followup',
+          referenceId: { [Op.in]: followUpIds },
+        },
+        attributes: ['userId', 'referenceId'],
+        raw: true,
+      });
+      const existingKeys = new Set(
+        existingNotifications.map((n) => `${n.userId}:${n.referenceId}`),
+      );
+
       for (const followUp of followUps) {
         const userId = followUp.createdBy; // createdBy is treated as owner/assignee
         if (!userId) continue;
 
-        // Query the notifications table to check if a reminder for this followup was already created for the user
-        const existingNotification = await this.notificationModel.findOne({
-          where: {
-            userId,
-            type: 'FOLLOW_UP',
-            referenceType: 'partner_followup',
-            referenceId: followUp.id,
-          },
-        });
-
-        // Skip sending reminder if it has already been generated
-        if (existingNotification) {
+        if (existingKeys.has(`${userId}:${followUp.id}`)) {
           continue;
         }
 

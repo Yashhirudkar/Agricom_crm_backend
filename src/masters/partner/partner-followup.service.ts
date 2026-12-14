@@ -126,29 +126,34 @@ export class PartnerFollowUpService {
         return followUp;
       })
       .then(async (followUp) => {
-        // 3. Post-commit side-effects
+        // 3. Post-commit side-effects concurrently
         const enquiryId =
           dto.enquiryId || (dto.entityType === 'enquiry' ? dto.entityId : null);
-        if (enquiryId && dto.status) {
-          await this.businessTransactionService.syncEnquiryStatus(
-            enquiryId.toString(),
-            dto.status,
-            user?.userId,
-            this.extractEnquirySyncDetails(dto),
-          );
-          this.emitFreightConfirmationIfSaved(
-            enquiryId,
-            dto,
-            followUp.workspaceId,
-          );
-        }
 
-        if (followUp.workspaceId && followUp.createdBy) {
-          await this.followUpNotificationService.checkAndSendUserReminders(
-            followUp.createdBy,
-            followUp.workspaceId,
-          );
-        }
+        await Promise.all([
+          enquiryId && dto.status
+            ? this.businessTransactionService
+                .syncEnquiryStatus(
+                  enquiryId.toString(),
+                  dto.status,
+                  user?.userId,
+                  this.extractEnquirySyncDetails(dto),
+                )
+                .then(() =>
+                  this.emitFreightConfirmationIfSaved(
+                    enquiryId,
+                    dto,
+                    followUp.workspaceId,
+                  ),
+                )
+            : Promise.resolve(),
+          followUp.workspaceId && followUp.createdBy
+            ? this.followUpNotificationService.checkAndSendUserReminders(
+                followUp.createdBy,
+                followUp.workspaceId,
+              )
+            : Promise.resolve(),
+        ]);
 
         return followUp;
       });
@@ -183,15 +188,19 @@ export class PartnerFollowUpService {
       ],
     });
 
-    // Collect quotation IDs to perform efficient batch runtime join
-    const quotationIds = rows
-      .filter(
-        (r) =>
-          r.entityId &&
-          (r.entityType?.toLowerCase() === 'quotation' ||
-            r.communicationType?.toUpperCase() === 'QUOTATION'),
-      )
-      .map((r) => r.entityId);
+    // Collect unique quotation IDs to perform efficient batch runtime join
+    const quotationIds = [
+      ...new Set(
+        rows
+          .filter(
+            (r) =>
+              r.entityId &&
+              (r.entityType?.toLowerCase() === 'quotation' ||
+                r.communicationType?.toUpperCase() === 'QUOTATION'),
+          )
+          .map((r) => r.entityId),
+      ),
+    ];
 
     const quotationsMap = new Map<number, any>();
     if (quotationIds.length > 0) {

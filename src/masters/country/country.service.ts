@@ -10,9 +10,12 @@ import { Port } from '../port/port.model';
 import { DestinationLocation } from './destination-location.model';
 import { RailwayStation } from './railway-station.model';
 import { ContractTransportLocation } from './contract-transport-location.model';
+import { TtlCache } from '../../common/utils/ttl-cache';
 
 @Injectable()
 export class CountryService {
+  private readonly cache = new TtlCache<any>(120_000, 100);
+
   constructor(
     @InjectModel(Country)
     private readonly countryModel: typeof Country,
@@ -31,6 +34,15 @@ export class CountryService {
     isActive?: string | boolean;
     limit?: number;
   }) {
+    const limit = query.limit ? Number(query.limit) : 300;
+    const cacheKey = !query.search
+      ? `list:${query.isActive ?? 'all'}:${limit}`
+      : null;
+    if (cacheKey) {
+      const cached = this.cache.get(cacheKey);
+      if (cached) return cached;
+    }
+
     const where: any = {};
 
     if (query.isActive !== undefined) {
@@ -46,20 +58,18 @@ export class CountryService {
       ];
     }
 
-    const limit = query.limit ? Number(query.limit) : 300;
-
-    const countries = await this.countryModel.findAll({
-      where,
-      order: [['name', 'ASC']],
-      limit,
-    });
-
-    // Safely get port counts per country
-    const portCounts = (await this.portModel.findAll({
-      attributes: ['countryId', [fn('COUNT', col('id')), 'count']],
-      group: ['countryId'],
-      raw: true,
-    })) as any[];
+    const [countries, portCounts] = await Promise.all([
+      this.countryModel.findAll({
+        where,
+        order: [['name', 'ASC']],
+        limit,
+      }),
+      this.portModel.findAll({
+        attributes: ['countryId', [fn('COUNT', col('id')), 'count']],
+        group: ['countryId'],
+        raw: true,
+      }) as Promise<any[]>,
+    ]);
 
     const countsMap = new Map<number, number>();
     for (const pc of portCounts) {
@@ -68,7 +78,7 @@ export class CountryService {
       }
     }
 
-    return countries.map((c: any) => {
+    const result = countries.map((c: any) => {
       const json = c.toJSON();
       return {
         ...json,
@@ -77,9 +87,16 @@ export class CountryService {
         portsCount: countsMap.get(c.id) || 0,
       };
     });
+    if (cacheKey) {
+      this.cache.set(cacheKey, result);
+    }
+    return result;
   }
 
   async getPortLocationOptions() {
+    const cached = this.cache.get('port-location-options');
+    if (cached) return cached;
+
     const [ports, customLocations] = await Promise.all([
       this.portModel.findAll({
         where: { isActive: true },
@@ -118,7 +135,7 @@ export class CountryService {
       }),
     ]);
 
-    return {
+    return this.cache.set('port-location-options', {
       data: [
         ...ports.map((port) => ({
           id: port.id,
@@ -137,7 +154,7 @@ export class CountryService {
           portType: 'CUSTOM',
         })),
       ],
-    };
+    });
   }
 
   async createDestinationLocation(data: {
@@ -174,11 +191,13 @@ export class CountryService {
     });
     if (existing) return existing;
 
-    return this.destinationLocationModel.create({
+    const createdLocation = await this.destinationLocationModel.create({
       countryId: country.id,
       cityName,
       placeName: placeName || null,
     });
+    this.cache.delete('port-location-options');
+    return createdLocation;
   }
 
   async getRailwayStations(countryName: string) {
@@ -357,13 +376,15 @@ export class CountryService {
     const iso2 = (data.iso2Code || data.name.slice(0, 2)).toUpperCase();
     const iso3 = (data.iso3Code || data.name.slice(0, 3)).toUpperCase();
 
-    return await this.countryModel.create({
+    const created = await this.countryModel.create({
       name: data.name.trim(),
       iso2Code: iso2,
       iso3Code: iso3,
       phoneCode: data.phoneCode || null,
       isActive: true,
     });
+    this.cache.clear();
+    return created;
   }
 
   async remove(id: number) {
@@ -381,6 +402,7 @@ export class CountryService {
     }
 
     await country.destroy();
+    this.cache.clear();
     return {
       success: true,
       message: `Country "${country.name}" deleted successfully`,

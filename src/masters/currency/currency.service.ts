@@ -12,6 +12,7 @@ import { CreateCurrencyDto } from './dto/create-currency.dto';
 import { UpdateCurrencyDto } from './dto/update-currency.dto';
 import { QueryCurrencyDto } from './dto/query-currency.dto';
 import { measureStartupStep } from '../../common/startup-timing';
+import { TtlCache } from '../../common/utils/ttl-cache';
 
 const ALL_WORLD_CURRENCIES = [
   { code: 'USD', name: 'US Dollar', symbol: '$', isActive: true },
@@ -204,6 +205,7 @@ const ALL_WORLD_CURRENCIES = [
 @Injectable()
 export class CurrencyService implements OnModuleInit {
   private readonly logger = new Logger(CurrencyService.name);
+  private readonly listCache = new TtlCache<any>(120_000, 100);
 
   constructor(
     @InjectModel(Currency)
@@ -258,7 +260,7 @@ export class CurrencyService implements OnModuleInit {
       dto.isActive !== undefined ? dto.isActive : dto.status !== 'Inactive';
     const status = isActive ? 'Active' : 'Inactive';
 
-    return await this.model.create({
+    const created = await this.model.create({
       ...dto,
       code: codeUpper,
       name: dto.name.trim(),
@@ -266,10 +268,19 @@ export class CurrencyService implements OnModuleInit {
       isActive,
       status,
     });
+    this.listCache.clear();
+    return created;
   }
 
   async findAll(query: QueryCurrencyDto) {
     const { search, status, page = 1, limit = 200 } = query;
+    const cacheKey = !search
+      ? `list:${status || 'all'}:${page}:${limit}`
+      : null;
+    if (cacheKey) {
+      const cached = this.listCache.get(cacheKey);
+      if (cached) return cached;
+    }
     const numLimit = Number(limit);
     const numPage = Number(page);
     const offset = (numPage - 1) * numLimit;
@@ -317,13 +328,17 @@ export class CurrencyService implements OnModuleInit {
       count = await this.model.count({ where: whereClause });
     }
 
-    return {
+    const result = {
       data: rows,
       total: count,
       page: numPage,
       limit: numLimit,
       totalPages: Math.ceil(count / numLimit) || 1,
     };
+    if (cacheKey) {
+      this.listCache.set(cacheKey, result);
+    }
+    return result;
   }
 
   async findOne(id: number): Promise<Currency> {
@@ -354,6 +369,7 @@ export class CurrencyService implements OnModuleInit {
     }
 
     await currency.update(updateData);
+    this.listCache.clear();
     return currency.reload();
   }
 
@@ -364,12 +380,14 @@ export class CurrencyService implements OnModuleInit {
       isActive: newActive,
       status: newActive ? 'Active' : 'Inactive',
     });
+    this.listCache.clear();
     return currency.reload();
   }
 
   async remove(id: number): Promise<Currency> {
     const currency = await this.findOne(id);
     await currency.destroy();
+    this.listCache.clear();
     return currency;
   }
 }

@@ -193,7 +193,29 @@ export class TaskEmployeeController {
       userById.set(u.id, u);
     }
 
+    // Prefetch any unlinked employee emails in 1 batch query instead of per-employee findOne
+    const unlinkedEmails = Array.from(
+      new Set(
+        employees
+          .map((emp) => (emp.email ? emp.email.toLowerCase().trim() : ''))
+          .filter((email) => email && !userByEmail.has(email)),
+      ),
+    );
+    if (unlinkedEmails.length > 0) {
+      const existingByEmail = await this.userModel.findAll({
+        where: { email: { [Op.in]: unlinkedEmails } },
+        attributes: ['id', 'name', 'email', 'avatarUrl'],
+      });
+      for (const u of existingByEmail) {
+        if (u.email) {
+          userByEmail.set(u.email.toLowerCase().trim(), u);
+          userById.set(u.id, u);
+        }
+      }
+    }
+
     const resultMap = new Map<string, any>();
+    const pendingEmpUserLinks: Array<{ empId: number; userId: number }> = [];
 
     for (const emp of employees) {
       const empEmail = emp.email ? emp.email.toLowerCase().trim() : '';
@@ -227,39 +249,28 @@ export class TaskEmployeeController {
             `${emp.firstName || ''} ${emp.lastName || ''}`
               .replace(/\s+/g, ' ')
               .trim() || 'Employee';
-          // Use clientId from request user for creating User account
           const newUserClientId = req.user?.clientId || companyId || null;
 
-          // Check by email first (might already exist with different casing)
-          let existingUser = await this.userModel.findOne({
-            where: { email: empEmail },
-            attributes: ['id', 'name', 'email', 'avatarUrl'],
+          const existingUser = await this.userModel.create({
+            name: fullName,
+            email: empEmail,
+            password: `EmpAuto@${emp.id}!`,
+            clientId: newUserClientId,
+            status: 'Active',
+            isActive: true,
           });
-
-          if (!existingUser) {
-            existingUser = await this.userModel.create({
-              name: fullName,
-              email: empEmail,
-              password: `EmpAuto@${emp.id}!`,
-              clientId: newUserClientId,
-              status: 'Active',
-              isActive: true,
-            });
-          }
 
           if (existingUser) {
             linkedUser = existingUser;
             userByEmail.set(empEmail, existingUser);
             userById.set(existingUser.id, existingUser);
-            // Update employee record to link userId
-            await this.employeeModel.update(
-              { userId: existingUser.id },
-              { where: { id: emp.id } },
-            );
+            pendingEmpUserLinks.push({ empId: emp.id, userId: existingUser.id });
           }
         } catch (e) {
           // If auto-create fails (e.g. email collision on concurrent request), skip safely
         }
+      } else if (linkedUser && emp.userId !== linkedUser.id) {
+        pendingEmpUserLinks.push({ empId: emp.id, userId: linkedUser.id });
       }
 
       // Still no user account (no email either) — skip this employee
@@ -314,6 +325,16 @@ export class TaskEmployeeController {
           user: u.toJSON(),
         });
       }
+    }
+
+    if (pendingEmpUserLinks.length > 0) {
+      await Promise.all(
+        pendingEmpUserLinks.map((link) =>
+          this.employeeModel
+            .update({ userId: link.userId }, { where: { id: link.empId } })
+            .catch(() => undefined),
+        ),
+      );
     }
 
     return {

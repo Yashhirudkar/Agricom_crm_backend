@@ -78,6 +78,25 @@ export class TaskActivityService {
     );
   }
 
+  async logBulkEvents(
+    taskIds: number[],
+    clientId: number,
+    userId: number | null,
+    actionType: string,
+    transaction?: Transaction,
+  ) {
+    if (!taskIds || taskIds.length === 0) return;
+    await this.activityRepo.bulkCreateLogs(
+      taskIds.map((taskId) => ({
+        taskId,
+        clientId,
+        userId,
+        actionType,
+      })),
+      transaction,
+    );
+  }
+
   async getActivitiesForTask(
     taskId: number,
     clientId: number,

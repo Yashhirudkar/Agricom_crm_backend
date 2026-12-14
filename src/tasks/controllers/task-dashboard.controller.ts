@@ -25,57 +25,54 @@ export class TaskDashboardController {
     const clientId = req.user?.clientId || 1;
     const userId = req.user?.id || 1;
 
-    // Simple implementation of dashboard stats for the current user
-    // 1. Total Assigned Tasks
-    const assignedTasksCount = await this.taskAssigneeModel.count({
-      where: { userId, clientId },
-    });
-
-    // 2. Overdue Tasks
-    const overdueTasksCount = await this.taskModel.count({
-      where: {
-        clientId,
-        dueDate: { [Op.lt]: new Date() },
-        isArchived: false,
-      },
-      include: [
-        {
-          model: TaskAssignee,
-          where: { userId },
-          required: true,
-        },
-        {
-          model: TaskStatus,
-          where: { isCompleted: false },
-          required: true,
-        },
-      ],
-    });
-
-    // 3. Completed Tasks Today
     const today = new Date();
     today.setHours(0, 0, 0, 0);
     const endToday = new Date();
     endToday.setHours(23, 59, 59, 999);
 
-    const completedTodayCount = await this.taskModel.count({
-      where: {
-        clientId,
-        updatedAt: { [Op.between]: [today, endToday] },
-      },
-      include: [
-        {
-          model: TaskAssignee,
-          where: { userId },
-          required: true,
-        },
-        {
-          model: TaskStatus,
-          where: { isCompleted: true },
-          required: true,
-        },
-      ],
-    });
+    const [assignedTasksCount, overdueTasksCount, completedTodayCount] =
+      await Promise.all([
+        this.taskAssigneeModel.count({
+          where: { userId, clientId },
+        }),
+        this.taskModel.count({
+          where: {
+            clientId,
+            dueDate: { [Op.lt]: new Date() },
+            isArchived: false,
+          },
+          include: [
+            {
+              model: TaskAssignee,
+              where: { userId },
+              required: true,
+            },
+            {
+              model: TaskStatus,
+              where: { isCompleted: false },
+              required: true,
+            },
+          ],
+        }),
+        this.taskModel.count({
+          where: {
+            clientId,
+            updatedAt: { [Op.between]: [today, endToday] },
+          },
+          include: [
+            {
+              model: TaskAssignee,
+              where: { userId },
+              required: true,
+            },
+            {
+              model: TaskStatus,
+              where: { isCompleted: true },
+              required: true,
+            },
+          ],
+        }),
+      ]);
 
     return {
       success: true,

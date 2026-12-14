@@ -63,7 +63,9 @@ export class StockCalculationService {
     rawContracts: RawContractPayload[],
     rawShipmentsOrQuery?: RawExecutedShipmentPayload[] | QueryStockDto,
     query?: QueryStockDto,
+    options?: { includeMovements?: boolean },
   ): StockCountryGroup[] {
+    const includeMovements = options?.includeMovements !== false;
     let rawShipments: RawExecutedShipmentPayload[] = [];
     let effectiveQuery: QueryStockDto | undefined = query;
 
@@ -184,70 +186,71 @@ export class StockCalculationService {
 
         const amountByCurrency = this.aggregateAmounts(bucket.contracts);
 
-        // Generate combined chronological Movement Register for Product Drawer
         const movements: StockMovementItem[] = [];
 
-        // Add IN movements (Approved Purchase Contracts)
-        for (const c of bucket.contracts) {
-          const unsold = !c.salesContractId;
-          movements.push({
-            id: `PC-${c.contractId}`,
-            date: c.contractDate,
-            movement: 'Purchase Contract Created',
-            movementType: 'Purchase Contract Created',
-            type: 'IN',
-            reference: unsold
-              ? '- UNSOLD'
-              : (c.businessReference || c.contractNo),
-            party: c.supplier || c.supplierName || '—',
-            supplier: c.supplier || c.supplierName || null,
-            buyer: c.buyer || c.buyerName || null,
-            product: productName,
-            in: c.purchaseQty,
-            out: 0,
-            balance: 0,
-            contractId: c.contractId,
-            salesContractId: c.salesContractId,
-            unsold,
+        if (includeMovements) {
+          // Add IN movements (Approved Purchase Contracts)
+          for (const c of bucket.contracts) {
+            const unsold = !c.salesContractId;
+            movements.push({
+              id: `PC-${c.contractId}`,
+              date: c.contractDate,
+              movement: 'Purchase Contract Created',
+              movementType: 'Purchase Contract Created',
+              type: 'IN',
+              reference: unsold
+                ? '- UNSOLD'
+                : (c.businessReference || c.contractNo),
+              party: c.supplier || c.supplierName || '—',
+              supplier: c.supplier || c.supplierName || null,
+              buyer: c.buyer || c.buyerName || null,
+              product: productName,
+              in: c.purchaseQty,
+              out: 0,
+              balance: 0,
+              contractId: c.contractId,
+              salesContractId: c.salesContractId,
+              unsold,
+            });
+          }
+
+          // Add OUT movements (Executed Shipments)
+          for (const s of bucket.shipments) {
+            movements.push({
+              id: `SH-${s.shipmentId}`,
+              date: s.loadingDate,
+              movement: 'Shipment Executed',
+              movementType: 'Shipment Executed',
+              type: 'OUT',
+              reference:
+                s.businessReference ||
+                s.shipmentReference ||
+                `Shipment #${s.shipmentNo}`,
+              party: s.buyer || '—',
+              buyer: s.buyer || null,
+              supplier: s.supplier || null,
+              product: productName,
+              in: 0,
+              out: s.executedQty,
+              balance: 0,
+              shipmentId: s.shipmentId,
+              remarks: s.remarks || null,
+            });
+          }
+
+          // Sort chronologically ascending (oldest first)
+          movements.sort((a, b) => {
+            const tA = new Date(a.date).getTime() || 0;
+            const tB = new Date(b.date).getTime() || 0;
+            return tA - tB;
           });
-        }
 
-        // Add OUT movements (Executed Shipments)
-        for (const s of bucket.shipments) {
-          movements.push({
-            id: `SH-${s.shipmentId}`,
-            date: s.loadingDate,
-            movement: 'Shipment Executed',
-            movementType: 'Shipment Executed',
-            type: 'OUT',
-            reference:
-              s.businessReference ||
-              s.shipmentReference ||
-              `Shipment #${s.shipmentNo}`,
-            party: s.buyer || '—',
-            buyer: s.buyer || null,
-            supplier: s.supplier || null,
-            product: productName,
-            in: 0,
-            out: s.executedQty,
-            balance: 0,
-            shipmentId: s.shipmentId,
-            remarks: s.remarks || null,
-          });
-        }
-
-        // Sort chronologically ascending (oldest first)
-        movements.sort((a, b) => {
-          const tA = new Date(a.date).getTime() || 0;
-          const tB = new Date(b.date).getTime() || 0;
-          return tA - tB;
-        });
-
-        // Compute running balance
-        let runningBalance = 0;
-        for (const m of movements) {
-          runningBalance = this.round(runningBalance + m.in - m.out);
-          m.balance = runningBalance;
+          // Compute running balance
+          let runningBalance = 0;
+          for (const m of movements) {
+            runningBalance = this.round(runningBalance + m.in - m.out);
+            m.balance = runningBalance;
+          }
         }
 
         productNodes.push({

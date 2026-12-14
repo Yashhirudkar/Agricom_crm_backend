@@ -199,41 +199,21 @@ export class DnbImportService {
     // Convert Annual Sales to INR
     const salesAmt = report.financial.annualSalesOriginal.value;
     const salesCurrency = report.financial.originalCurrency.value;
+    const creditAmt = report.risk.creditLimitOriginal.value;
+    const creditCurrency =
+      report.risk.creditLimitCurrency.value || salesCurrency;
+
+    const shouldConvertSales =
+      salesAmt !== null && Number.isFinite(salesAmt) && Boolean(salesCurrency);
+    const shouldConvertCredit =
+      creditAmt !== null &&
+      Number.isFinite(creditAmt) &&
+      Boolean(creditCurrency);
 
     if (salesAmt !== null && Number.isFinite(salesAmt)) {
       const formattedSales = this.formatDetectedAmount(salesAmt);
       if (salesCurrency) {
         report.financial.detectedValueDisplay = `${formattedSales} ${salesCurrency}`;
-        try {
-          const conversion = await this.exchangeRateService.convertAmountToInr(
-            salesAmt,
-            salesCurrency,
-          );
-          report.financial.annualSalesInr = {
-            value: conversion.convertedAmountInr,
-            confidence: report.financial.annualSalesOriginal.confidence,
-            source: 'DERIVED',
-            rawText: report.financial.detectedValueDisplay,
-            needsReview:
-              report.financial.annualSalesOriginal.needsReview ||
-              report.financial.originalCurrency.needsReview,
-          };
-          report.financial.exchangeRate = conversion.exchangeRate;
-          report.financial.exchangeRateDate = conversion.effectiveDate;
-          report.financial.exchangeRateSource = conversion.source;
-          report.financial.isFallbackRate = conversion.isFallbackRate;
-          if (conversion.isFallbackRate) {
-            warnings.push(
-              `Using last stored FX rate for ${salesCurrency} (${conversion.effectiveDate}).`,
-            );
-          }
-        } catch (error) {
-          const msg =
-            error instanceof Error
-              ? error.message
-              : `Exchange rate unavailable for ${salesCurrency} to INR.`;
-          warnings.push(msg);
-        }
       } else {
         report.financial.detectedValueDisplay = formattedSales;
         warnings.push(
@@ -246,38 +226,71 @@ export class DnbImportService {
       );
     }
 
-    // Convert Credit Limit to INR if foreign currency detected
-    const creditAmt = report.risk.creditLimitOriginal.value;
-    const creditCurrency =
-      report.risk.creditLimitCurrency.value || salesCurrency;
+    if (shouldConvertCredit && !report.risk.creditLimitCurrency.value) {
+      report.risk.creditLimitCurrency = {
+        value: creditCurrency,
+        confidence: 72,
+        source: 'DERIVED',
+        rawText: null,
+        needsReview: true,
+      };
+    }
 
-    if (creditAmt !== null && Number.isFinite(creditAmt)) {
-      if (creditCurrency) {
-        if (!report.risk.creditLimitCurrency.value) {
-          report.risk.creditLimitCurrency = {
-            value: creditCurrency,
-            confidence: 72,
-            source: 'DERIVED',
-            rawText: null,
-            needsReview: true,
-          };
-        }
-        try {
-          const conv = await this.exchangeRateService.convertAmountToInr(
-            creditAmt,
-            creditCurrency,
+    const [salesConvResult, creditConvResult] = await Promise.all([
+      shouldConvertSales
+        ? this.exchangeRateService
+            .convertAmountToInr(salesAmt!, salesCurrency!)
+            .then((value) => ({ ok: true as const, value }))
+            .catch((error) => ({ ok: false as const, error }))
+        : Promise.resolve(null),
+      shouldConvertCredit
+        ? this.exchangeRateService
+            .convertAmountToInr(creditAmt!, creditCurrency!)
+            .then((value) => ({ ok: true as const, value }))
+            .catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+    if (salesConvResult) {
+      if (salesConvResult.ok) {
+        const conversion = salesConvResult.value;
+        report.financial.annualSalesInr = {
+          value: conversion.convertedAmountInr,
+          confidence: report.financial.annualSalesOriginal.confidence,
+          source: 'DERIVED',
+          rawText: report.financial.detectedValueDisplay,
+          needsReview:
+            report.financial.annualSalesOriginal.needsReview ||
+            report.financial.originalCurrency.needsReview,
+        };
+        report.financial.exchangeRate = conversion.exchangeRate;
+        report.financial.exchangeRateDate = conversion.effectiveDate;
+        report.financial.exchangeRateSource = conversion.source;
+        report.financial.isFallbackRate = conversion.isFallbackRate;
+        if (conversion.isFallbackRate) {
+          warnings.push(
+            `Using last stored FX rate for ${salesCurrency} (${conversion.effectiveDate}).`,
           );
-          report.risk.creditLimitInr = {
-            value: conv.convertedAmountInr,
-            confidence: report.risk.creditLimitOriginal.confidence,
-            source: 'DERIVED',
-            rawText: `${this.formatDetectedAmount(creditAmt)} ${creditCurrency}`,
-            needsReview: report.risk.creditLimitOriginal.needsReview,
-          };
-        } catch {
-          // Non-fatal: keep original credit limit visible even if FX fails
         }
+      } else {
+        const error = salesConvResult.error;
+        const msg =
+          error instanceof Error
+            ? error.message
+            : `Exchange rate unavailable for ${salesCurrency} to INR.`;
+        warnings.push(msg);
       }
+    }
+
+    if (creditConvResult?.ok) {
+      const conv = creditConvResult.value;
+      report.risk.creditLimitInr = {
+        value: conv.convertedAmountInr,
+        confidence: report.risk.creditLimitOriginal.confidence,
+        source: 'DERIVED',
+        rawText: `${this.formatDetectedAmount(creditAmt!)} ${creditCurrency}`,
+        needsReview: report.risk.creditLimitOriginal.needsReview,
+      };
     }
 
     const extractedCount = this.countExtractedFields(report);
@@ -352,68 +365,71 @@ export class DnbImportService {
     ];
 
     try {
-      // 1. Primary duplicate check: D-U-N-S Number (stored in productNotes reference or taxId)
-      if (duns && dunsDigits) {
-        const dunsMatch = await this.partnerModel.findOne({
-          where: {
-            ...baseWhere,
-            [Op.or]: [
-              { productNotes: { [Op.iLike]: `%${duns}%` } },
-              { productNotes: { [Op.iLike]: `%${dunsDigits}%` } },
-              { taxId: { [Op.iLike]: `%${duns}%` } },
-              { taxId: { [Op.iLike]: `%${dunsDigits}%` } },
-            ],
-          },
-          attributes,
-        });
-        if (dunsMatch) {
-          return {
-            found: true,
-            matchType: 'DUNS',
-            matchedValue: duns,
-            partner: this.serializePartnerMatch(dunsMatch),
-          };
-        }
-      }
+      const cleanTax =
+        vatOrReg && vatOrReg.trim().length >= 4 ? vatOrReg.trim() : null;
+      const cleanName =
+        companyName && companyName.trim().length >= 3
+          ? companyName.trim()
+          : null;
 
-      // 2. Secondary check: VAT / Registration Number matching taxId
-      if (vatOrReg && vatOrReg.trim().length >= 4) {
-        const cleanTax = vatOrReg.trim();
-        const taxMatch = await this.partnerModel.findOne({
-          where: {
-            ...baseWhere,
-            taxId: { [Op.iLike]: cleanTax },
-          },
-          attributes,
-        });
-        if (taxMatch) {
-          return {
-            found: true,
-            matchType: 'VAT_TAX_ID',
-            matchedValue: cleanTax,
-            partner: this.serializePartnerMatch(taxMatch),
-          };
-        }
-      }
+      const [dunsMatch, taxMatch, nameMatch] = await Promise.all([
+        duns && dunsDigits
+          ? this.partnerModel.findOne({
+              where: {
+                ...baseWhere,
+                [Op.or]: [
+                  { productNotes: { [Op.iLike]: `%${duns}%` } },
+                  { productNotes: { [Op.iLike]: `%${dunsDigits}%` } },
+                  { taxId: { [Op.iLike]: `%${duns}%` } },
+                  { taxId: { [Op.iLike]: `%${dunsDigits}%` } },
+                ],
+              },
+              attributes,
+            })
+          : Promise.resolve(null),
+        cleanTax
+          ? this.partnerModel.findOne({
+              where: {
+                ...baseWhere,
+                taxId: { [Op.iLike]: cleanTax },
+              },
+              attributes,
+            })
+          : Promise.resolve(null),
+        cleanName
+          ? this.partnerModel.findOne({
+              where: {
+                ...baseWhere,
+                entityName: { [Op.iLike]: cleanName },
+              },
+              attributes,
+            })
+          : Promise.resolve(null),
+      ]);
 
-      // 3. Tertiary check: exact Entity Name match
-      if (companyName && companyName.trim().length >= 3) {
-        const cleanName = companyName.trim();
-        const nameMatch = await this.partnerModel.findOne({
-          where: {
-            ...baseWhere,
-            entityName: { [Op.iLike]: cleanName },
-          },
-          attributes,
-        });
-        if (nameMatch) {
-          return {
-            found: true,
-            matchType: 'COMPANY_NAME',
-            matchedValue: cleanName,
-            partner: this.serializePartnerMatch(nameMatch),
-          };
-        }
+      if (dunsMatch) {
+        return {
+          found: true,
+          matchType: 'DUNS',
+          matchedValue: duns,
+          partner: this.serializePartnerMatch(dunsMatch),
+        };
+      }
+      if (taxMatch) {
+        return {
+          found: true,
+          matchType: 'VAT_TAX_ID',
+          matchedValue: cleanTax,
+          partner: this.serializePartnerMatch(taxMatch),
+        };
+      }
+      if (nameMatch) {
+        return {
+          found: true,
+          matchType: 'COMPANY_NAME',
+          matchedValue: cleanName,
+          partner: this.serializePartnerMatch(nameMatch),
+        };
       }
     } catch (error) {
       this.logger.warn(

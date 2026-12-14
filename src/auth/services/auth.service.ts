@@ -107,8 +107,8 @@ export class AuthService {
         );
       }
 
-      // Load user workspaces and full details
-      const fullUser = await this.usersService.findByIdWithRoles(user.id);
+      // Load user workspaces and details (without deep RBAC matrix join)
+      const fullUser = await this.usersService.findByIdWithWorkspaces(user.id);
       if (!fullUser) throw new UnauthorizedException('User details not found');
 
       // Determine type
@@ -360,7 +360,9 @@ export class AuthService {
       let type: 'super_admin' | 'client_admin' | 'user' = 'user';
 
       if (session.userId) {
-        const user = await this.usersService.findByIdWithRoles(session.userId);
+        const user = await this.usersService.findByIdWithWorkspaces(
+          session.userId,
+        );
         if (!user || user.status === 'Suspended' || !user.isActive) {
           throw new UnauthorizedException('User not found or inactive');
         }

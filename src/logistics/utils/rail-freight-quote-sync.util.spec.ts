@@ -5,6 +5,8 @@ import {
   extractUniqueSiblingShipmentIds,
   findMatchingSiblingQuote,
   isRailOriginTransportMode,
+  normalizeRoutePath,
+  resolveLogisticsTransportMode,
   stripRailSyncControlFields,
 } from './rail-freight-quote-sync.util';
 
@@ -64,6 +66,7 @@ describe('rail-freight-quote-sync.util', () => {
         remarks: 'Rake freight',
         origin: 'Kota Junction',
         destination: 'Mundra Port',
+        routePath: ['KZ', 'RU', 'BY', 'PL'],
       };
 
       const cleanDto = stripRailSyncControlFields(dto);
@@ -104,6 +107,7 @@ describe('rail-freight-quote-sync.util', () => {
       expect(payload.paymentTermId).toBe(9);
       expect(payload.paymentTerms).toBe('Net 15');
       expect(payload.remarks).toBe('Rake freight');
+      expect(payload.routePath).toEqual(['KZ', 'RU', 'BY', 'PL']);
       expect(payload.version).toBe(1);
       expect(payload.isPreferred).toBe(false);
     });
@@ -173,6 +177,82 @@ describe('rail-freight-quote-sync.util', () => {
         snapshot,
       );
       expect(matched?.id).toBe(23);
+    });
+  });
+
+  describe('resolveLogisticsTransportMode', () => {
+    it('resolves Rail for rail/wagon originTransportMode and enquiry modes/types', () => {
+      expect(
+        resolveLogisticsTransportMode({
+          salesContract: { originTransportMode: 'rail', transportMode: 'sea' },
+          currentTransportMode: 'Road',
+        }),
+      ).toBe('Rail');
+      expect(
+        resolveLogisticsTransportMode({
+          salesContract: { originTransportMode: 'Rail Freight / Wagon' },
+        }),
+      ).toBe('Rail');
+      expect(
+        resolveLogisticsTransportMode({
+          salesContract: { originTransportMode: 'wagon' },
+        }),
+      ).toBe('Rail');
+      expect(
+        resolveLogisticsTransportMode({
+          enquiry: { shipmentMode: 'RAIL' },
+        }),
+      ).toBe('Rail');
+      expect(
+        resolveLogisticsTransportMode({
+          enquiry: { shipmentType: 'WAGON' },
+        }),
+      ).toBe('Rail');
+    });
+
+    it('resolves Sea, Road, and Air accurately with Road fallback', () => {
+      expect(
+        resolveLogisticsTransportMode({
+          salesContract: { originTransportMode: 'bulk' },
+        }),
+      ).toBe('Sea');
+      expect(
+        resolveLogisticsTransportMode({
+          enquiry: { shipmentMode: 'SHIP' },
+        }),
+      ).toBe('Sea');
+      expect(
+        resolveLogisticsTransportMode({
+          salesContract: { originTransportMode: 'air' },
+        }),
+      ).toBe('Air');
+      expect(
+        resolveLogisticsTransportMode({
+          salesContract: { originTransportMode: 'road' },
+        }),
+      ).toBe('Road');
+      expect(resolveLogisticsTransportMode({})).toBe('Road');
+    });
+  });
+
+  describe('normalizeRoutePath', () => {
+    it('normalizes array stops, strips arrow characters, and returns null when empty', () => {
+      expect(normalizeRoutePath([' kz ', 'ru →', ' by ', '', 'pl'])).toEqual([
+        'KZ',
+        'RU',
+        'BY',
+        'PL',
+      ]);
+      expect(normalizeRoutePath(['Almaty', 'Omsk', 'Moscow', 'Warsaw'])).toEqual([
+        'ALMATY',
+        'OMSK',
+        'MOSCOW',
+        'WARSAW',
+      ]);
+      expect(normalizeRoutePath(['  ', '→'])).toBeNull();
+      expect(normalizeRoutePath([])).toBeNull();
+      expect(normalizeRoutePath(null)).toBeNull();
+      expect(normalizeRoutePath(undefined)).toBeUndefined();
     });
   });
 });

@@ -43,6 +43,7 @@ import {
 import { QuerySalesContractDto } from './dto/query-sales-contract.dto';
 import { generateShipmentReference } from './utils/shipment-reference.util';
 import { getContractItemQuantityDescription } from './utils/quantity-description.util';
+import { ProformaInvoicesService } from '../proforma-invoices/services/proforma-invoices.service';
 import {
   formatQuantityMt,
   fromMilliUnits,
@@ -66,6 +67,7 @@ import { NotificationsGateway } from '../notifications/gateways/notifications.ga
 import { DomesticBank } from '../banks/models/domestic-bank.model';
 import { NostroBank } from '../banks/models/nostro-bank.model';
 import { Company } from '../companies/models/company.model';
+import { InvoiceLockService } from '../export-invoices/services/invoice-lock.service';
 
 @Injectable()
 export class SalesContractService implements OnModuleInit {
@@ -90,6 +92,10 @@ export class SalesContractService implements OnModuleInit {
     @Optional()
     @Inject(forwardRef(() => LogisticsService))
     private readonly logisticsService?: LogisticsService,
+    @Optional()
+    private readonly invoiceLockService?: InvoiceLockService,
+    @Optional()
+    private readonly proformaInvoicesService?: ProformaInvoicesService,
   ) {}
 
   async onModuleInit() {
@@ -144,90 +150,158 @@ export class SalesContractService implements OnModuleInit {
   }
 
   private async validateForeignKeys(companyId: number, dto: any) {
-    if (dto.buyerId) {
-      const buyer = await Partner.findOne({
-        where: { id: dto.buyerId, companyId },
-      });
-      if (!buyer)
-        throw new BadRequestException(
-          'Buyer not found or does not belong to company',
-        );
+    const uniqueProductIds = [
+      ...new Set(
+        (dto.items || []).map((i: any) => i.productId).filter(Boolean),
+      ),
+    ] as number[];
+    const uniqueBagTypeIds = [
+      ...new Set(
+        (dto.items || []).map((i: any) => i.bagTypeId).filter(Boolean),
+      ),
+    ] as number[];
+    const uniquePackingTypeIds = [
+      ...new Set(
+        (dto.items || []).map((i: any) => i.packingTypeId).filter(Boolean),
+      ),
+    ] as number[];
+    const uniqueBagSpecIds = [
+      ...new Set(
+        (dto.items || [])
+          .map((i: any) => i.bagSpecificationId)
+          .filter(Boolean),
+      ),
+    ] as number[];
+
+    const [
+      buyer,
+      seller,
+      broker,
+      st,
+      pt,
+      products,
+      bagTypes,
+      packingTypes,
+      bagSpecs,
+    ] = await Promise.all([
+      dto.buyerId
+        ? Partner.findOne({
+            where: { id: dto.buyerId, companyId },
+            attributes: ['id'],
+          })
+        : Promise.resolve(true),
+      dto.sellerId
+        ? Partner.findOne({
+            where: { id: dto.sellerId, companyId },
+            attributes: ['id'],
+          })
+        : Promise.resolve(true),
+      dto.brokerId
+        ? Partner.findOne({
+            where: { id: dto.brokerId, companyId },
+            attributes: ['id'],
+          })
+        : Promise.resolve(true),
+      dto.shipmentTypeId
+        ? ShipmentType.findOne({
+            where: { id: dto.shipmentTypeId, companyId },
+            attributes: ['id'],
+          })
+        : Promise.resolve(true),
+      dto.paymentTermId
+        ? PaymentTerm.findOne({
+            where: { id: dto.paymentTermId, companyId },
+            attributes: ['id'],
+          })
+        : Promise.resolve(true),
+      Promise.all(
+        uniqueProductIds.map((id) =>
+          Product.findOne({
+            where: { id, companyId },
+            attributes: ['id'],
+          }).then((res) => (res ? id : null)),
+        ),
+      ),
+      Promise.all(
+        uniqueBagTypeIds.map((id) =>
+          BagType.findOne({
+            where: { id, companyId },
+            attributes: ['id'],
+          }).then((res) => (res ? id : null)),
+        ),
+      ),
+      Promise.all(
+        uniquePackingTypeIds.map((id) =>
+          PackingType.findOne({
+            where: { id, companyId },
+            attributes: ['id'],
+          }).then((res) => (res ? id : null)),
+        ),
+      ),
+      Promise.all(
+        uniqueBagSpecIds.map((id) =>
+          BagSpecification.findOne({
+            where: { id, companyId },
+            attributes: ['id'],
+          }).then((res) => (res ? id : null)),
+        ),
+      ),
+    ]);
+
+    if (dto.buyerId && !buyer) {
+      throw new BadRequestException(
+        'Buyer not found or does not belong to company',
+      );
     }
-    if (dto.sellerId) {
-      const seller = await Partner.findOne({
-        where: { id: dto.sellerId, companyId },
-      });
-      if (!seller)
-        throw new BadRequestException(
-          'Seller not found or does not belong to company',
-        );
+    if (dto.sellerId && !seller) {
+      throw new BadRequestException(
+        'Seller not found or does not belong to company',
+      );
     }
-    if (dto.brokerId) {
-      const broker = await Partner.findOne({
-        where: { id: dto.brokerId, companyId },
-      });
-      if (!broker)
-        throw new BadRequestException(
-          'Broker not found or does not belong to company',
-        );
+    if (dto.brokerId && !broker) {
+      throw new BadRequestException(
+        'Broker not found or does not belong to company',
+      );
     }
-    if (dto.shipmentTypeId) {
-      const st = await ShipmentType.findOne({
-        where: { id: dto.shipmentTypeId, companyId },
-      });
-      if (!st)
-        throw new BadRequestException(
-          'Shipment Type not found or does not belong to company',
-        );
+    if (dto.shipmentTypeId && !st) {
+      throw new BadRequestException(
+        'Shipment Type not found or does not belong to company',
+      );
     }
-    if (dto.paymentTermId) {
-      const pt = await PaymentTerm.findOne({
-        where: { id: dto.paymentTermId, companyId },
-      });
-      if (!pt)
-        throw new BadRequestException(
-          'Payment Term not found or does not belong to company',
-        );
+    if (dto.paymentTermId && !pt) {
+      throw new BadRequestException(
+        'Payment Term not found or does not belong to company',
+      );
     }
 
-    if (dto.items && dto.items.length > 0) {
-      for (const item of dto.items) {
-        if (item.productId) {
-          const prod = await Product.findOne({
-            where: { id: item.productId, companyId },
-          });
-          if (!prod)
-            throw new BadRequestException(
-              'Product not found or does not belong to company',
-            );
-        }
-        if (item.bagTypeId) {
-          const bagType = await BagType.findOne({
-            where: { id: item.bagTypeId, companyId },
-          });
-          if (!bagType)
-            throw new BadRequestException(
-              'Bag Type not found or does not belong to company',
-            );
-        }
-        if (item.packingTypeId) {
-          const pack = await PackingType.findOne({
-            where: { id: item.packingTypeId, companyId },
-          });
-          if (!pack)
-            throw new BadRequestException(
-              'Packing Type not found or does not belong to company',
-            );
-        }
-        if (item.bagSpecificationId) {
-          const spec = await BagSpecification.findOne({
-            where: { id: item.bagSpecificationId, companyId },
-          });
-          if (!spec)
-            throw new BadRequestException(
-              'Bag Specification not found or does not belong to company',
-            );
-        }
+    const validProducts = new Set(products.filter(Boolean));
+    const validBagTypes = new Set(bagTypes.filter(Boolean));
+    const validPackingTypes = new Set(packingTypes.filter(Boolean));
+    const validBagSpecs = new Set(bagSpecs.filter(Boolean));
+
+    for (const item of dto.items || []) {
+      if (item.productId && !validProducts.has(item.productId)) {
+        throw new BadRequestException(
+          'Product not found or does not belong to company',
+        );
+      }
+      if (item.bagTypeId && !validBagTypes.has(item.bagTypeId)) {
+        throw new BadRequestException(
+          'Bag Type not found or does not belong to company',
+        );
+      }
+      if (item.packingTypeId && !validPackingTypes.has(item.packingTypeId)) {
+        throw new BadRequestException(
+          'Packing Type not found or does not belong to company',
+        );
+      }
+      if (
+        item.bagSpecificationId &&
+        !validBagSpecs.has(item.bagSpecificationId)
+      ) {
+        throw new BadRequestException(
+          'Bag Specification not found or does not belong to company',
+        );
       }
     }
   }
@@ -370,6 +444,15 @@ export class SalesContractService implements OnModuleInit {
 
   async create(dto: CreateSalesContractDto, user: any): Promise<SalesContract> {
     const companyId: number = user?.companyId;
+
+    if (dto.advancePercentage !== undefined && dto.advancePercentage !== null) {
+      const advPct = Number(dto.advancePercentage);
+      if (!Number.isFinite(advPct) || advPct < 0 || advPct > 100) {
+        throw new BadRequestException(
+          'Advance (%) must be a valid number between 0 and 100.',
+        );
+      }
+    }
 
     // ── Step 1: Determine if this is an Agricom auto-number seller ──────────
     let resolvedContractNumber: string = dto.contractNumber?.trim() || '';
@@ -551,9 +634,18 @@ export class SalesContractService implements OnModuleInit {
           transaction: t,
         });
 
+      const resolvedTransportMode =
+        dto.originTransportMode ||
+        dto.destinationTransportMode ||
+        dto.transportMode ||
+        'sea';
+
+      const { generateProformaInvoice: _genPi, ...contractCreateDto } =
+        dto as any;
       const contract = await this.model.create(
         {
-          ...dto,
+          ...contractCreateDto,
+          transportMode: resolvedTransportMode,
           ...(validatedBank.domesticBankId !== undefined
             ? { domesticBankId: validatedBank.domesticBankId }
             : {}),
@@ -576,9 +668,9 @@ export class SalesContractService implements OnModuleInit {
       // 3. Create Items
       if (dto.items && dto.items.length > 0) {
         const mode =
-          contract.transportMode ||
           contract.originTransportMode ||
           contract.destinationTransportMode ||
+          contract.transportMode ||
           'sea';
         const contractContainerType = contract.containerType || '40 FT';
         const contractTolerance = contract.tolerancePercentage ?? 5;
@@ -787,6 +879,13 @@ export class SalesContractService implements OnModuleInit {
         .catch(() => {});
     }
 
+    if (dto.generateProformaInvoice && this.proformaInvoicesService) {
+      await this.proformaInvoicesService.syncOrCreateFromSalesContract(
+        createdContract.id,
+        user,
+      );
+    }
+
     return createdContract;
   }
 
@@ -796,6 +895,10 @@ export class SalesContractService implements OnModuleInit {
       businessReference,
       status,
       buyerId,
+      sellerId,
+      brokerId,
+      partnerId,
+      salesExecutiveId,
       financialYear,
       page = 1,
       limit = 10,
@@ -829,6 +932,24 @@ export class SalesContractService implements OnModuleInit {
     }
     if (status) whereClause.status = status;
     if (buyerId) whereClause.buyerId = buyerId;
+    if (sellerId) whereClause.sellerId = sellerId;
+    if (brokerId) whereClause.brokerId = brokerId;
+    if (partnerId) {
+      const pid = Number(partnerId);
+      whereClause[Op.and] = whereClause[Op.and] || [];
+      whereClause[Op.and].push({
+        [Op.or]: [{ buyerId: pid }, { sellerId: pid }, { brokerId: pid }],
+      });
+    }
+    if (salesExecutiveId) {
+      const execId = Number(salesExecutiveId);
+      whereClause[Op.and] = whereClause[Op.and] || [];
+      whereClause[Op.and].push(
+        Sequelize.literal(
+          `COALESCE((SELECT e.created_by FROM enquiries e WHERE e.id = "SalesContract"."enquiry_id" LIMIT 1), "SalesContract"."created_by") = ${execId}`,
+        ),
+      );
+    }
     if (financialYear) whereClause.financialYear = financialYear;
 
     const sortDirection =
@@ -859,16 +980,22 @@ export class SalesContractService implements OnModuleInit {
           attributes: ['id', 'businessReference'],
           required: false,
         },
-        { model: SalesContractDocument, attributes: ['id'] },
-        { model: SalesContractDocumentFile, attributes: ['id'] },
+        { model: SalesContractDocument, attributes: ['id'], separate: true },
+        {
+          model: SalesContractDocumentFile,
+          attributes: ['id'],
+          separate: true,
+        },
         {
           model: SalesContractItem,
+          separate: true,
           include: [{ model: Product, attributes: ['name'] }],
         },
         {
           model: PurchaseContract,
-          attributes: ['id', 'quantity', 'status'],
+          attributes: ['id', 'quantity', 'status', 'salesContractId'],
           required: false,
+          separate: true,
           include: [
             {
               model: PurchaseContractItem,
@@ -881,6 +1008,7 @@ export class SalesContractService implements OnModuleInit {
           model: TransportDetail,
           as: 'transportDetails',
           required: false,
+          separate: true,
         },
       ],
       distinct: true,
@@ -970,7 +1098,12 @@ export class SalesContractService implements OnModuleInit {
           required: false,
           include: [
             { model: Company, attributes: ['id', 'name', 'legalName'] },
-            { model: NostroBank, as: 'nostroAccounts', required: false },
+            {
+              model: NostroBank,
+              as: 'nostroAccounts',
+              required: false,
+              separate: true,
+            },
           ],
         },
         {
@@ -983,6 +1116,7 @@ export class SalesContractService implements OnModuleInit {
               model: TransportDetail,
               as: 'transportDetails',
               required: false,
+              separate: true,
             },
           ],
           required: false,
@@ -997,17 +1131,20 @@ export class SalesContractService implements OnModuleInit {
         { model: PaymentTerm },
         {
           model: SalesContractItem,
+          separate: true,
           include: [Product, BagType, PackingType, BagSpecification],
         },
-        { model: SalesContractShipment },
+        { model: SalesContractShipment, separate: true },
         {
           model: SalesContractDocument,
+          separate: true,
           include: [TradeDocument],
         },
         {
           model: PurchaseContract,
-          attributes: ['id', 'quantity', 'status'],
+          attributes: ['id', 'quantity', 'status', 'salesContractId'],
           required: false,
+          separate: true,
           include: [
             {
               model: PurchaseContractItem,
@@ -1020,6 +1157,7 @@ export class SalesContractService implements OnModuleInit {
           model: TransportDetail,
           as: 'transportDetails',
           required: false,
+          separate: true,
         },
       ],
     });
@@ -1157,6 +1295,13 @@ export class SalesContractService implements OnModuleInit {
           scJson.purchaseContracts.length > 0),
     );
 
+    if (this.proformaInvoicesService) {
+      const hasActivePi = await this.proformaInvoicesService
+        .hasActiveForContract(id)
+        .catch(() => false);
+      (item as any).setDataValue('generateProformaInvoice', hasActivePi);
+    }
+
     return item;
   }
 
@@ -1166,6 +1311,15 @@ export class SalesContractService implements OnModuleInit {
     user: any,
   ): Promise<SalesContract> {
     const contract = await this.findOne(id, user?.companyId);
+
+    if (dto.advancePercentage !== undefined && dto.advancePercentage !== null) {
+      const advPct = Number(dto.advancePercentage);
+      if (!Number.isFinite(advPct) || advPct < 0 || advPct > 100) {
+        throw new BadRequestException(
+          'Advance (%) must be a valid number between 0 and 100.',
+        );
+      }
+    }
 
     if (
       dto.enquiryId !== undefined &&
@@ -1286,8 +1440,18 @@ export class SalesContractService implements OnModuleInit {
       const freightRule = evaluateFreightRequired(pcShipmentType, st);
       const isFreightRequired = freightRule.freightRequired;
 
+      const resolvedUpdateTransportMode =
+        dto.originTransportMode ||
+        dto.destinationTransportMode ||
+        dto.transportMode ||
+        contract.originTransportMode ||
+        contract.destinationTransportMode ||
+        contract.transportMode ||
+        'sea';
+
       const updateData: any = {
         ...dto,
+        transportMode: resolvedUpdateTransportMode,
         ...(validatedBank.domesticBankId !== undefined
           ? { domesticBankId: validatedBank.domesticBankId }
           : {}),
@@ -1302,6 +1466,7 @@ export class SalesContractService implements OnModuleInit {
         updatedBy: user?.userId,
       };
       delete updateData.exportCommercialCode;
+      delete updateData.generateProformaInvoice;
       if (dto.contractDate) {
         updateData.contractDate = new Date(dto.contractDate);
       }
@@ -1354,9 +1519,9 @@ export class SalesContractService implements OnModuleInit {
         const updatedItemIds: number[] = [];
 
         const mode =
-          contract.transportMode ||
           contract.originTransportMode ||
           contract.destinationTransportMode ||
+          contract.transportMode ||
           'sea';
         const contractContainerType = contract.containerType || '40 FT';
         const contractTolerance = contract.tolerancePercentage ?? 5;
@@ -1612,6 +1777,37 @@ export class SalesContractService implements OnModuleInit {
           );
 
           if (existing) {
+            if (this.invoiceLockService) {
+              const hasQtyChange =
+                Number(existing.quantity || 0) !== Number(finalQty || 0);
+              const hasContainerChange =
+                Number(existing.noOfContainers || 1) !==
+                Number(finalContainers || 1);
+              const existingDateStr = existing.shipmentDate
+                ? new Date(existing.shipmentDate).toISOString().split('T')[0]
+                : '';
+              const nextDateStr = shipment.shipmentDate
+                ? new Date(shipment.shipmentDate).toISOString().split('T')[0]
+                : '';
+              if (
+                hasQtyChange ||
+                hasContainerChange ||
+                existingDateStr !== nextDateStr ||
+                (shipment.status && shipment.status !== existing.status)
+              ) {
+                await this.invoiceLockService.assertUnlockedByInvoice({
+                  shipmentIds: [existing.id],
+                  module: 'shipments',
+                  entityType: 'SalesContractShipment',
+                  entityId: existing.id,
+                  action: 'UPDATE_CONTRACT_SHIPMENT',
+                  errorMessage:
+                    'Shipment is locked because a Commercial Invoice has already been generated.',
+                  user,
+                  transaction: t,
+                });
+              }
+            }
             const shipmentFreightRequired = isFreightRequired;
             await existing.update(
               {
@@ -1722,6 +1918,19 @@ export class SalesContractService implements OnModuleInit {
         );
 
         for (const s of shipmentsToDelete) {
+          if (this.invoiceLockService) {
+            await this.invoiceLockService.assertUnlockedByInvoice({
+              shipmentIds: [s.id],
+              module: 'shipments',
+              entityType: 'SalesContractShipment',
+              entityId: s.id,
+              action: 'DELETE_SHIPMENT',
+              errorMessage:
+                'Shipment is locked because a Commercial Invoice has already been generated.',
+              user,
+              transaction: t,
+            });
+          }
           // If referenced by Purchase Contract or cargo, NEVER delete - soft cancel to preserve FK integrity
           if (referencedShipmentIds.has(s.id)) {
             await s.update(
@@ -1853,6 +2062,21 @@ export class SalesContractService implements OnModuleInit {
       'contract_updated',
     );
 
+    if (this.proformaInvoicesService) {
+      if (dto.generateProformaInvoice) {
+        await this.proformaInvoicesService.syncOrCreateFromSalesContract(
+          updated.id,
+          user,
+        );
+      } else {
+        await this.proformaInvoicesService
+          .syncOrCreateFromSalesContract(updated.id, user, {
+            onlyIfDraftExists: true,
+          })
+          .catch(() => {});
+      }
+    }
+
     return updated;
   }
 
@@ -1889,13 +2113,6 @@ export class SalesContractService implements OnModuleInit {
     }
 
     await this.sequelize.transaction(async (transaction) => {
-      if (dto.status === 'Active' && contract.enquiryId) {
-        await this.businessTransactionService.ensureForSalesContract(
-          contract.id,
-          user?.userId,
-          transaction,
-        );
-      }
       await contract.update(
         { status: dto.status, updatedBy: user?.userId },
         { transaction },
@@ -2002,17 +2219,33 @@ export class SalesContractService implements OnModuleInit {
   }
 
   async getDocuments(id: number, companyId?: number) {
-    const contract = await this.findOne(id, companyId);
+    const contractWhere: any = { id };
+    if (companyId) contractWhere.companyId = companyId;
 
-    const mappingFiles = await this.documentFileModel.findAll({
-      where: { salesContractId: id },
-      include: [Attachment, TradeDocument],
-    });
+    const [contract, contractDocs, mappingFiles] = await Promise.all([
+      this.model.findOne({
+        where: contractWhere,
+        attributes: ['id'],
+        raw: true,
+      }),
+      this.documentModel.findAll({
+        where: { salesContractId: id },
+        include: [TradeDocument],
+      }),
+      this.documentFileModel.findAll({
+        where: { salesContractId: id },
+        include: [Attachment, TradeDocument],
+      }),
+    ]);
+
+    if (!contract) {
+      throw new NotFoundException('Sales Contract not found');
+    }
 
     const docMap = new Map<number, any>();
 
-    // 1. Populate from contract.documents (saved documents)
-    for (const doc of contract.documents) {
+    // 1. Populate from contract documents
+    for (const doc of contractDocs) {
       if (doc.tradeDocument) {
         const mapping = mappingFiles.find(
           (f) => f.tradeDocumentId === doc.tradeDocumentId,
@@ -2128,6 +2361,23 @@ export class SalesContractService implements OnModuleInit {
 
   async remove(id: number, user: any): Promise<SalesContract> {
     const contract = await this.findOne(id, user?.companyId);
+    if (this.invoiceLockService && Array.isArray(contract.shipments)) {
+      const shipmentIds = contract.shipments
+        .map((s: any) => Number(s?.id))
+        .filter((sid: number) => Number.isSafeInteger(sid) && sid > 0);
+      if (shipmentIds.length > 0) {
+        await this.invoiceLockService.assertUnlockedByInvoice({
+          shipmentIds,
+          module: 'shipments',
+          entityType: 'SalesContract',
+          entityId: id,
+          action: 'DELETE_CONTRACT_SHIPMENTS',
+          errorMessage:
+            'Shipment is locked because a Commercial Invoice has already been generated.',
+          user,
+        });
+      }
+    }
     if (contract.status !== 'Draft' && contract.status !== 'Cancelled') {
       throw new BadRequestException(
         'Only Draft or Cancelled contracts can be deleted',

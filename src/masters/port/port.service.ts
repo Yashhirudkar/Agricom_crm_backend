@@ -5,7 +5,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/sequelize';
-import { Op } from 'sequelize';
+import { Op, QueryTypes } from 'sequelize';
 import * as ExcelJS from 'exceljs';
 import { Port, PortType, PortShippingLine } from './port.model';
 import { Country } from '../country/country.model';
@@ -14,10 +14,12 @@ import { CreatePortDto } from './dto/create-port.dto';
 import { UpdatePortDto } from './dto/update-port.dto';
 import { QueryPortDto } from './dto/query-port.dto';
 import { AddShippingLineToPortDto } from './dto/port-shipping-line.dto';
+import { TtlCache } from '../../common/utils/ttl-cache';
 
 @Injectable()
 export class PortService {
   private readonly logger = new Logger(PortService.name);
+  private readonly listCache = new TtlCache<any>(120_000, 150);
 
   constructor(
     @InjectModel(Port)
@@ -31,11 +33,27 @@ export class PortService {
   ) {}
 
   async findAll(query: QueryPortDto) {
+    const search = query.search?.trim();
+    const page = query.page ? Math.max(1, parseInt(query.page)) : 1;
+    const limit = query.limit ? Math.max(1, parseInt(query.limit)) : 50;
+    const activeParam =
+      query.isActive !== undefined ? query.isActive : query.is_active;
+    const countryParam = query.countryId || query.country_id;
+    const cityParam = query.cityName || query.city_name;
+    const portTypeParam = query.portType || query.port_type;
+    const lineParam = query.shippingLineId || query.shipping_line_id;
+
+    const cacheKey = !search
+      ? `list:${activeParam ?? 'all'}:${countryParam ?? 'all'}:${cityParam ?? ''}:${portTypeParam ?? 'all'}:${lineParam ?? 'all'}:${page}:${limit}`
+      : null;
+    if (cacheKey) {
+      const cached = this.listCache.get(cacheKey);
+      if (cached) return cached;
+    }
+
     const where: any = {};
 
     // 1. Status Filter
-    const activeParam =
-      query.isActive !== undefined ? query.isActive : query.is_active;
     if (
       activeParam !== undefined &&
       activeParam !== 'all' &&
@@ -45,7 +63,6 @@ export class PortService {
     }
 
     // 2. Country Filter
-    const countryParam = query.countryId || query.country_id;
     if (countryParam && countryParam !== 'all') {
       const parsed = parseInt(String(countryParam), 10);
       if (!isNaN(parsed)) {
@@ -65,19 +82,16 @@ export class PortService {
       }
     }
 
-    const cityParam = query.cityName || query.city_name;
     if (cityParam?.trim()) {
       where.cityName = { [Op.iLike]: cityParam.trim() };
     }
 
     // 3. Port Type Filter
-    const portTypeParam = query.portType || query.port_type;
     if (portTypeParam && portTypeParam !== 'all') {
       where.portType = portTypeParam.toUpperCase();
     }
 
     // 4. Shipping Line Filter
-    const lineParam = query.shippingLineId || query.shipping_line_id;
     if (lineParam && lineParam !== 'all') {
       const lineId = parseInt(lineParam);
       const portMappings = await this.portShippingLineModel.findAll({
@@ -89,22 +103,22 @@ export class PortService {
     }
 
     // 5. Search Filter (searches port name, unlocode, port code, country name, shipping line name)
-    const search = query.search?.trim();
     if (search) {
       const q = `%${search.toLowerCase()}%`;
 
-      // Pre-resolve countries matching search
-      const matchingCountries = await this.countryModel.findAll({
-        where: { name: { [Op.iLike]: q } },
-        attributes: ['id'],
-      });
+      const [matchingCountries, matchingLines] = await Promise.all([
+        this.countryModel.findAll({
+          where: { name: { [Op.iLike]: q } },
+          attributes: ['id'],
+          raw: true,
+        }),
+        this.shippingLineModel.findAll({
+          where: { lineName: { [Op.iLike]: q } },
+          attributes: ['id'],
+          raw: true,
+        }),
+      ]);
       const matchingCountryIds = matchingCountries.map((c) => c.id);
-
-      // Pre-resolve shipping lines matching search
-      const matchingLines = await this.shippingLineModel.findAll({
-        where: { lineName: { [Op.iLike]: q } },
-        attributes: ['id'],
-      });
       const matchingLineIds = matchingLines.map((l) => l.id);
 
       let portIdsFromLines: number[] = [];
@@ -112,6 +126,7 @@ export class PortService {
         const mappings = await this.portShippingLineModel.findAll({
           where: { shippingLineId: { [Op.in]: matchingLineIds } },
           attributes: ['portId'],
+          raw: true,
         });
         portIdsFromLines = mappings.map((m) => m.portId);
       }
@@ -134,29 +149,43 @@ export class PortService {
       where[Op.or] = orConditions;
     }
 
-    const page = query.page ? Math.max(1, parseInt(query.page)) : 1;
-    const limit = query.limit ? Math.max(1, parseInt(query.limit)) : 50;
     const offset = (page - 1) * limit;
 
-    const { count, rows } = await this.portModel.findAndCountAll({
-      where,
-      order: [['portName', 'ASC']],
-      limit,
-      offset,
-      distinct: true,
-      include: [
-        {
-          model: Country,
-          as: 'country',
-          attributes: ['id', 'name', 'iso2Code', 'iso3Code'],
-        },
-        {
-          model: ShippingLine,
-          as: 'shippingLines',
-          through: { attributes: ['id', 'isActive', 'remarks'] },
-        },
-      ],
-    });
+    const [{ count, rows }, portStatsRows, totalShippingLines] =
+      await Promise.all([
+        this.portModel.findAndCountAll({
+          where,
+          order: [['portName', 'ASC']],
+          limit,
+          offset,
+          distinct: true,
+          include: [
+            {
+              model: Country,
+              as: 'country',
+              attributes: ['id', 'name', 'iso2Code', 'iso3Code'],
+            },
+            {
+              model: ShippingLine,
+              as: 'shippingLines',
+              through: { attributes: ['id', 'isActive', 'remarks'] },
+            },
+          ],
+        }),
+        this.portModel.sequelize.query<{
+          totalPorts: string | number;
+          activePorts: string | number;
+          totalCountries: string | number;
+        }>(
+          `SELECT
+             COUNT(*) AS "totalPorts",
+             COUNT(*) FILTER (WHERE is_active = true) AS "activePorts",
+             COUNT(DISTINCT country_id) AS "totalCountries"
+           FROM ports`,
+          { type: QueryTypes.SELECT },
+        ),
+        this.shippingLineModel.count(),
+      ]);
 
     const items = rows.map((p: any) => {
       const json = p.toJSON();
@@ -174,18 +203,11 @@ export class PortService {
       };
     });
 
-    // Global Stats for Port Master header
-    const totalPorts = await this.portModel.count();
-    const activePorts = await this.portModel.count({
-      where: { isActive: true },
-    });
-    const totalCountries = await this.portModel.count({
-      distinct: true,
-      col: 'country_id',
-    });
-    const totalShippingLines = await this.shippingLineModel.count();
+    const totalPorts = Number(portStatsRows[0]?.totalPorts || 0);
+    const activePorts = Number(portStatsRows[0]?.activePorts || 0);
+    const totalCountries = Number(portStatsRows[0]?.totalCountries || 0);
 
-    return {
+    const result = {
       data: items,
       total: count,
       page,
@@ -199,6 +221,10 @@ export class PortService {
         totalShippingLines,
       },
     };
+    if (cacheKey) {
+      this.listCache.set(cacheKey, result);
+    }
+    return result;
   }
 
   async findOne(id: number) {
@@ -305,15 +331,18 @@ export class PortService {
       const uniqueLineIds = [
         ...new Set(lineIds.map((id) => Number(id)).filter(Boolean)),
       ];
-      for (const lineId of uniqueLineIds) {
-        await this.portShippingLineModel.create({
-          portId: newPort.id,
-          shippingLineId: lineId,
-          isActive: true,
-        });
+      if (uniqueLineIds.length > 0) {
+        await this.portShippingLineModel.bulkCreate(
+          uniqueLineIds.map((lineId) => ({
+            portId: newPort.id,
+            shippingLineId: lineId,
+            isActive: true,
+          })),
+        );
       }
     }
 
+    this.listCache.clear();
     return await this.findOne(newPort.id);
   }
 
@@ -398,25 +427,30 @@ export class PortService {
       const currentIds = new Set(currentMappings.map((m) => m.shippingLineId));
 
       // Lines to remove
-      const toRemove = currentMappings.filter(
-        (m) => !targetIds.has(m.shippingLineId),
-      );
-      for (const m of toRemove) {
-        await m.destroy();
-      }
+      const removeIds = currentMappings
+        .filter((m) => !targetIds.has(m.shippingLineId))
+        .map((m) => m.id);
+      const addIds = [...targetIds].filter((lineId) => !currentIds.has(lineId));
 
-      // Lines to add
-      for (const lineId of targetIds) {
-        if (!currentIds.has(lineId)) {
-          await this.portShippingLineModel.create({
-            portId: id,
-            shippingLineId: lineId,
-            isActive: true,
-          });
-        }
-      }
+      await Promise.all([
+        removeIds.length > 0
+          ? this.portShippingLineModel.destroy({
+              where: { id: { [Op.in]: removeIds } },
+            })
+          : Promise.resolve(),
+        addIds.length > 0
+          ? this.portShippingLineModel.bulkCreate(
+              addIds.map((lineId) => ({
+                portId: id,
+                shippingLineId: lineId,
+                isActive: true,
+              })),
+            )
+          : Promise.resolve(),
+      ]);
     }
 
+    this.listCache.clear();
     return await this.findOne(id);
   }
 
@@ -427,6 +461,7 @@ export class PortService {
     }
     port.isActive = !port.isActive;
     await port.save();
+    this.listCache.clear();
     return port;
   }
 
@@ -535,6 +570,41 @@ export class PortService {
     let skippedRows = 0;
     const errors: string[] = [];
 
+    // Preload reference tables into local lookup maps to eliminate N+1 findOne queries
+    const [existingCountries, existingLines, existingPorts, existingMappings] =
+      await Promise.all([
+        this.countryModel.findAll({
+          attributes: ['id', 'name', 'iso2Code'],
+        }),
+        this.shippingLineModel.findAll({
+          attributes: ['id', 'lineName'],
+        }),
+        this.portModel.findAll(),
+        this.portShippingLineModel.findAll({
+          attributes: ['portId', 'shippingLineId'],
+          raw: true,
+        }),
+      ]);
+
+    const countryMap = new Map<string, Country>();
+    for (const c of existingCountries) {
+      if (c.name) countryMap.set(c.name.trim().toLowerCase(), c);
+      if (c.iso2Code) countryMap.set(c.iso2Code.trim().toLowerCase(), c);
+    }
+    const lineMap = new Map<string, ShippingLine>();
+    for (const l of existingLines) {
+      if (l.lineName) lineMap.set(l.lineName.trim().toLowerCase(), l);
+    }
+    const portMap = new Map<string, Port>();
+    for (const p of existingPorts) {
+      if (p.countryId && p.portName) {
+        portMap.set(`${p.countryId}:${p.portName.trim().toLowerCase()}`, p);
+      }
+    }
+    const mappingSet = new Set<string>(
+      existingMappings.map((m) => `${m.portId}:${m.shippingLineId}`),
+    );
+
     for (let index = 0; index < rows.length; index++) {
       const row = rows[index];
       const countryRaw = (row.country || '').trim();
@@ -549,14 +619,8 @@ export class PortService {
 
       try {
         // 1. Resolve Country (Reuse or Create)
-        let country = await this.countryModel.findOne({
-          where: {
-            [Op.or]: [
-              { name: { [Op.iLike]: countryRaw } },
-              { iso2Code: { [Op.iLike]: countryRaw } },
-            ],
-          },
-        });
+        const countryKey = countryRaw.toLowerCase();
+        let country = countryMap.get(countryKey);
 
         if (!country) {
           country = await this.countryModel.create({
@@ -565,32 +629,29 @@ export class PortService {
             iso3Code: countryRaw.slice(0, 3).toUpperCase(),
             isActive: true,
           });
+          countryMap.set(countryKey, country);
           createdCountries++;
         }
 
         // 2. Resolve Shipping Line if provided (Reuse or Create)
         let shippingLine: ShippingLine | null = null;
         if (lineRaw) {
-          shippingLine = await this.shippingLineModel.findOne({
-            where: { lineName: { [Op.iLike]: lineRaw } },
-          });
+          const lineKey = lineRaw.toLowerCase();
+          shippingLine = lineMap.get(lineKey) || null;
 
           if (!shippingLine) {
             shippingLine = await this.shippingLineModel.create({
               lineName: lineRaw,
               isActive: true,
             });
+            lineMap.set(lineKey, shippingLine);
             createdShippingLines++;
           }
         }
 
         // 3. Resolve Port (Update or Create)
-        let port = await this.portModel.findOne({
-          where: {
-            countryId: country.id,
-            portName: { [Op.iLike]: portRaw },
-          },
-        });
+        const portKey = `${country.id}:${portRaw.toLowerCase()}`;
+        let port = portMap.get(portKey);
 
         const unlocode = row.unlocode
           ? row.unlocode.trim().toUpperCase()
@@ -610,9 +671,9 @@ export class PortService {
               : 'SEA',
             isActive: true,
           });
+          portMap.set(portKey, port);
           createdPorts++;
         } else {
-          // Update unlocode or type if provided
           let changed = false;
           if (cityRaw && port.cityName !== cityRaw) {
             port.cityName = cityRaw;
@@ -634,19 +695,14 @@ export class PortService {
 
         // 4. Link Shipping Line to Port (No duplicate mappings)
         if (shippingLine) {
-          const mapping = await this.portShippingLineModel.findOne({
-            where: {
-              portId: port.id,
-              shippingLineId: shippingLine.id,
-            },
-          });
-
-          if (!mapping) {
+          const mapKey = `${port.id}:${shippingLine.id}`;
+          if (!mappingSet.has(mapKey)) {
             await this.portShippingLineModel.create({
               portId: port.id,
               shippingLineId: shippingLine.id,
               isActive: true,
             });
+            mappingSet.add(mapKey);
             linkedRelations++;
           } else {
             skippedRows++;
@@ -659,6 +715,8 @@ export class PortService {
         );
       }
     }
+
+    this.listCache.clear();
 
     return {
       success: true,

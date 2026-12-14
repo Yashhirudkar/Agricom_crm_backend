@@ -64,19 +64,23 @@ export class FollowUpNotificationService {
         `Found ${followUps.length} pending follow-ups for user ${userId} today. Processing notifications...`,
       );
 
-      for (const followUp of followUps) {
-        // Query the notifications table to check if a reminder for this followup was already created for the user
-        const existingNotification = await this.notificationModel.findOne({
-          where: {
-            userId,
-            type: 'FOLLOW_UP',
-            referenceType: 'partner_followup',
-            referenceId: followUp.id,
-          },
-        });
+      const followUpIds = followUps.map((f) => f.id);
+      const existingNotifications = await this.notificationModel.findAll({
+        where: {
+          userId,
+          type: 'FOLLOW_UP',
+          referenceType: 'partner_followup',
+          referenceId: { [Op.in]: followUpIds },
+        },
+        attributes: ['referenceId'],
+        raw: true,
+      });
+      const existingFollowUpIds = new Set(
+        existingNotifications.map((n) => Number(n.referenceId)),
+      );
 
-        // Skip sending reminder if it has already been generated
-        if (existingNotification) {
+      for (const followUp of followUps) {
+        if (existingFollowUpIds.has(Number(followUp.id))) {
           continue;
         }
 

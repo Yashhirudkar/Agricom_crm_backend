@@ -28,6 +28,31 @@ export class QuerySalesContractDto {
   buyerId?: number;
 
   @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  sellerId?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  brokerId?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  partnerId?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  salesExecutiveId?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  companyId?: number;
+
+  @IsOptional()
   @IsString()
   financialYear?: string;
 

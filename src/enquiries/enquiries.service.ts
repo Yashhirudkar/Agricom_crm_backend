@@ -235,11 +235,16 @@ export class EnquiriesService {
     private readonly logisticsService: LogisticsService,
   ) {}
 
+  private enquirySeqEnsured = false;
+
   private async generateEnquiryNumber(transaction?: any): Promise<string> {
-    await this.sequelize.query(
-      `CREATE SEQUENCE IF NOT EXISTS enquiries_no_seq START 1;`,
-      { transaction },
-    );
+    if (!this.enquirySeqEnsured) {
+      await this.sequelize.query(
+        `CREATE SEQUENCE IF NOT EXISTS enquiries_no_seq START 1;`,
+        { transaction },
+      );
+      this.enquirySeqEnsured = true;
+    }
     const result = await this.sequelize.query(
       `SELECT nextval('enquiries_no_seq')`,
       { type: QueryTypes.SELECT, transaction },
@@ -257,51 +262,80 @@ export class EnquiriesService {
     packingTypeId?: number,
     brokerRoleId?: number,
     brokerId?: number,
-  ) {
-    if (partnerRoleId) {
-      const role = await this.partnerRoleModel.findOne({
-        where: { id: partnerRoleId, isActive: true, companyId },
-      });
-      if (!role)
-        throw new BadRequestException('Partner Role not found or inactive');
+  ): Promise<{
+    partner: Partner | null;
+    broker: Partner | null;
+    partnerRoleName: string | null;
+    product: Product | null;
+    packingType: PackingType | null;
+  }> {
+    const roleIds = [
+      ...new Set([partnerRoleId, brokerRoleId].filter(Boolean) as number[]),
+    ];
+    const partnerIds = [
+      ...new Set([partnerId, brokerId].filter(Boolean) as number[]),
+    ];
+
+    const [roles, partners, product, packingType] = await Promise.all([
+      roleIds.length > 0
+        ? this.partnerRoleModel.findAll({
+            where: { id: { [Op.in]: roleIds }, isActive: true, companyId },
+            attributes: ['id', 'name'],
+          })
+        : Promise.resolve([]),
+      partnerIds.length > 0
+        ? this.partnerModel.findAll({
+            where: { id: { [Op.in]: partnerIds }, isActive: true, companyId },
+            attributes: ['id', 'entityName', 'annualTurnover'],
+          })
+        : Promise.resolve([]),
+      productId
+        ? this.productModel.findOne({
+            where: { id: productId, isActive: true, companyId },
+            attributes: ['id', 'name'],
+          })
+        : Promise.resolve(null),
+      packingTypeId
+        ? this.packingTypeModel.findOne({
+            where: { id: packingTypeId, isActive: true, companyId },
+            attributes: ['id', 'name'],
+          })
+        : Promise.resolve(null),
+    ]);
+
+    const roleMap = new Map(roles.map((r) => [r.id, r]));
+    const partnerMap = new Map(partners.map((p) => [p.id, p]));
+
+    if (partnerRoleId && !roleMap.has(partnerRoleId)) {
+      throw new BadRequestException('Partner Role not found or inactive');
     }
-    if (partnerId) {
-      const partner = await this.partnerModel.findOne({
-        where: { id: partnerId, isActive: true, companyId },
-      });
-      if (!partner)
-        throw new BadRequestException('Partner not found or inactive');
+    if (partnerId && !partnerMap.has(partnerId)) {
+      throw new BadRequestException('Partner not found or inactive');
     }
-    if (productId) {
-      const product = await this.productModel.findOne({
-        where: { id: productId, isActive: true, companyId },
-      });
-      if (!product)
-        throw new BadRequestException('Product not found or inactive');
+    if (productId && !product) {
+      throw new BadRequestException('Product not found or inactive');
     }
-    if (packingTypeId) {
-      const packing = await this.packingTypeModel.findOne({
-        where: { id: packingTypeId, isActive: true, companyId },
-      });
-      if (!packing)
-        throw new BadRequestException('Packing Type not found or inactive');
+    if (packingTypeId && !packingType) {
+      throw new BadRequestException('Packing Type not found or inactive');
     }
-    if (brokerRoleId) {
-      const role = await this.partnerRoleModel.findOne({
-        where: { id: brokerRoleId, isActive: true, companyId },
-      });
-      if (!role)
-        throw new BadRequestException(
-          'Broker Partner Role not found or inactive',
-        );
+    if (brokerRoleId && !roleMap.has(brokerRoleId)) {
+      throw new BadRequestException(
+        'Broker Partner Role not found or inactive',
+      );
     }
-    if (brokerId) {
-      const broker = await this.partnerModel.findOne({
-        where: { id: brokerId, isActive: true, companyId },
-      });
-      if (!broker)
-        throw new BadRequestException('Broker Partner not found or inactive');
+    if (brokerId && !partnerMap.has(brokerId)) {
+      throw new BadRequestException('Broker Partner not found or inactive');
     }
+
+    return {
+      partner: partnerId ? partnerMap.get(partnerId) || null : null,
+      broker: brokerId ? partnerMap.get(brokerId) || null : null,
+      partnerRoleName: partnerRoleId
+        ? roleMap.get(partnerRoleId)?.name || null
+        : null,
+      product,
+      packingType,
+    };
   }
 
   private normalizeLogisticsPayload(dto: any): any {
@@ -521,15 +555,26 @@ export class EnquiriesService {
 
   async create(dto: CreateEnquiryDto, user: any): Promise<Enquiry> {
     const companyId: number = user?.companyId;
-    await this.validateForeignKeys(
-      companyId,
-      dto.partnerRoleId,
-      dto.partnerId,
-      dto.productId,
-      dto.packingTypeId,
-      dto.brokerRoleId,
-      dto.brokerId,
-    );
+    const [fkData, creator] = await Promise.all([
+      this.validateForeignKeys(
+        companyId,
+        dto.partnerRoleId,
+        dto.partnerId,
+        dto.productId,
+        dto.packingTypeId,
+        dto.brokerRoleId,
+        dto.brokerId,
+      ),
+      user?.userId
+        ? this.sequelize
+            .query('SELECT name FROM users WHERE id = ?', {
+              replacements: [user.userId],
+              type: QueryTypes.SELECT,
+            })
+            .then((res: any) => res[0])
+        : Promise.resolve(null),
+    ]);
+    const { partner, broker, partnerRoleName, product, packingType } = fkData;
 
     const normalized = this.normalizeLogisticsPayload(dto);
     this.validateCommercials(normalized);
@@ -561,46 +606,6 @@ export class EnquiriesService {
         }
       }
     }
-
-    // Pre-fetch relation names outside the transaction to keep it short
-    const [partner, broker, partnerRoleName, product, packingType, creator] =
-      await Promise.all([
-        normalized.partnerId
-          ? this.partnerModel.findByPk(normalized.partnerId, {
-              attributes: ['id', 'entityName', 'annualTurnover'],
-            })
-          : Promise.resolve(null),
-        normalized.brokerId
-          ? this.partnerModel.findByPk(normalized.brokerId, {
-              attributes: ['id', 'entityName'],
-            })
-          : Promise.resolve(null),
-        normalized.partnerRoleId
-          ? this.partnerRoleModel
-              .findByPk(normalized.partnerRoleId, {
-                attributes: ['id', 'name'],
-              })
-              .then((r: any) => r?.name || null)
-          : Promise.resolve(null),
-        normalized.productId
-          ? this.productModel.findByPk(normalized.productId, {
-              attributes: ['id', 'name'],
-            })
-          : Promise.resolve(null),
-        normalized.packingTypeId
-          ? this.packingTypeModel.findByPk(normalized.packingTypeId, {
-              attributes: ['id', 'name'],
-            })
-          : Promise.resolve(null),
-        user?.userId
-          ? this.sequelize
-              .query('SELECT name FROM users WHERE id = ?', {
-                replacements: [user.userId],
-                type: QueryTypes.SELECT,
-              })
-              .then((res: any) => res[0])
-          : Promise.resolve(null),
-      ]);
 
     // Snapshot Partner Annual Sales (Turnover) at enquiry creation time
     // ── DB transaction ────────────────────────────────────────────────────────
@@ -800,16 +805,28 @@ export class EnquiriesService {
     const { limit: finalLimit, offset } = buildPagination(page, limit);
     const normalizedSearch = search?.trim();
 
-    const whereClause: any = {
-      ...buildSearchQuery(normalizedSearch, ['enquiryNo']), // Search on enquiryNo directly
-    };
+    const whereClause: any = {};
+
+    const isRefSearch =
+      normalizedSearch && isBusinessReferenceSearch(normalizedSearch);
+
+    const [businessRefTxId, searchTxId] = await Promise.all([
+      businessReference
+        ? resolveBusinessTransactionId(
+            businessReference,
+            (query as any).companyId,
+          )
+        : Promise.resolve(undefined),
+      isRefSearch
+        ? resolveBusinessTransactionId(
+            normalizedSearch,
+            (query as any).companyId,
+          )
+        : Promise.resolve(null),
+    ]);
 
     if (businessReference) {
-      whereClause.businessTransactionId =
-        (await resolveBusinessTransactionId(
-          businessReference,
-          (query as any).companyId,
-        )) ?? -1;
+      whereClause.businessTransactionId = businessRefTxId ?? -1;
     }
 
     if (normalizedSearch) {
@@ -820,17 +837,10 @@ export class EnquiriesService {
         { '$product.name$': { [Op.iLike]: searchPattern } },
         { '$creator.name$': { [Op.iLike]: searchPattern } },
       ];
-      if (isBusinessReferenceSearch(normalizedSearch)) {
-        const transactionId = await resolveBusinessTransactionId(
-          normalizedSearch,
-          (query as any).companyId,
-        );
-        if (transactionId !== null) {
-          searchConditions.push({ businessTransactionId: transactionId });
-        }
+      if (isRefSearch && searchTxId !== null) {
+        searchConditions.push({ businessTransactionId: searchTxId });
       }
       whereClause[Op.or] = searchConditions;
-      delete whereClause.enquiryNo;
     }
 
     if (partnerRoleId) whereClause.partnerRoleId = partnerRoleId;
@@ -859,31 +869,41 @@ export class EnquiriesService {
     if (potentialEnquiry !== undefined)
       whereClause.potentialEnquiry = potentialEnquiry;
 
+    const companyIdFilter = (query as any).companyId;
+    if (companyIdFilter) {
+      whereClause.companyId = companyIdFilter;
+    }
+
     if (withoutSalesContract) {
+      const companySql = companyIdFilter
+        ? ` AND company_id = ${Number(companyIdFilter)}`
+        : '';
       whereClause.id = {
         [Op.notIn]: Sequelize.literal(
-          `(SELECT enquiry_id FROM sales_contracts WHERE enquiry_id IS NOT NULL AND company_id = ${(query as any).companyId})`,
+          `(SELECT enquiry_id FROM sales_contracts WHERE enquiry_id IS NOT NULL${companySql})`,
         ),
       };
     }
 
     if (withoutPurchaseContract) {
-      const companyId = (query as any).companyId;
-      const salesContractCondition = {
-        [Op.in]: Sequelize.literal(
-          `(SELECT enquiry_id FROM sales_contracts WHERE enquiry_id IS NOT NULL AND company_id = ${companyId})`,
-        ),
-      };
-      const withoutPurchaseContractCondition = {
-        [Op.notIn]: Sequelize.literal(
-          `(SELECT sc.enquiry_id FROM purchase_contracts pc JOIN sales_contracts sc ON pc.sales_contract_id = sc.id WHERE sc.enquiry_id IS NOT NULL AND sc.company_id = ${companyId})`,
-        ),
-      };
+      const companySql = companyIdFilter
+        ? ` AND sc.company_id = ${Number(companyIdFilter)}`
+        : '';
+      const companyScSql = companyIdFilter
+        ? ` AND company_id = ${Number(companyIdFilter)}`
+        : '';
       whereClause.id = {
         [Op.and]: [
-          ...(whereClause.id ? [whereClause.id] : []),
-          salesContractCondition,
-          withoutPurchaseContractCondition,
+          {
+            [Op.in]: Sequelize.literal(
+              `(SELECT enquiry_id FROM sales_contracts WHERE enquiry_id IS NOT NULL${companyScSql})`,
+            ),
+          },
+          {
+            [Op.notIn]: Sequelize.literal(
+              `(SELECT sc.enquiry_id FROM purchase_contracts pc JOIN sales_contracts sc ON pc.sales_contract_id = sc.id WHERE sc.enquiry_id IS NOT NULL${companySql})`,
+            ),
+          },
         ],
       };
     }
@@ -920,14 +940,21 @@ export class EnquiriesService {
             ['createdAt', 'DESC'],
           ];
 
+    const scAttrCompanySql = companyIdFilter
+      ? ` AND sc.company_id = ${Number(companyIdFilter)}`
+      : '';
+    const findAllIncludes = INCLUDE_RELATIONS.map((inc) =>
+      (inc as any).as === 'transportDetails' ? { ...inc, separate: true } : inc,
+    );
+
     const { rows, count } = await this.enquiryModel.findAndCountAll({
-      where: { ...whereClause, companyId: (query as any).companyId },
+      where: whereClause,
       ...(withoutPurchaseContract && {
         attributes: {
           include: [
             [
               Sequelize.literal(
-                `(SELECT sc.id FROM sales_contracts sc WHERE sc.enquiry_id = "Enquiry"."id" AND sc.company_id = ${(query as any).companyId} LIMIT 1)`,
+                `(SELECT sc.id FROM sales_contracts sc WHERE sc.enquiry_id = "Enquiry"."id"${scAttrCompanySql} LIMIT 1)`,
               ),
               'salesContractId',
             ],
@@ -937,7 +964,7 @@ export class EnquiriesService {
       limit: finalLimit,
       offset,
       order,
-      include: INCLUDE_RELATIONS,
+      include: findAllIncludes,
       distinct: true,
       subQuery: false,
     });
@@ -1311,8 +1338,6 @@ export class EnquiriesService {
       }
     });
 
-    const updatedEnquiry = await enquiry.reload({ include: INCLUDE_RELATIONS });
-
     if (hasUpdatedFreightConfirmation) {
       this.notificationsGateway?.server?.emit('freight-confirmation:updated', {
         enquiryId: id,
@@ -1320,46 +1345,45 @@ export class EnquiriesService {
       });
     }
 
-    // Synchronize logistics workspace routes with latest Transport Details
-    await this.logisticsService
-      .syncLogisticsRoutesForEnquiry(id, companyId)
-      .catch((err) =>
-        this.logger.warn(
-          `Could not sync logistics routes on enquiry update: ${err?.message}`,
-        ),
-      );
+    const statusChanged =
+      Boolean(normalizedDto.status) &&
+      normalizedDto.status !== oldEnquiryData.status;
 
-    // ── Log Bid & Offer / Price Changes ──
-    await this.enquiryActivityService
-      .logPriceChange(id, oldEnquiryData, normalizedDto, user)
-      .catch((err) =>
-        this.logger.error(
-          `[Activity] Failed to log price change for ${id}: ${err?.message}`,
+    const [updatedEnquiry] = await Promise.all([
+      enquiry.reload({ include: INCLUDE_RELATIONS }),
+      this.logisticsService
+        .syncLogisticsRoutesForEnquiry(id, companyId)
+        .catch((err) =>
+          this.logger.warn(
+            `Could not sync logistics routes on enquiry update: ${err?.message}`,
+          ),
         ),
-      );
-
-    // ── Log Status Changes ──
-    if (
-      normalizedDto.status &&
-      normalizedDto.status !== oldEnquiryData.status
-    ) {
-      await this.enquiryActivityService
-        .createActivity({
-          enquiryId: id,
-          activityType: 'STATUS_CHANGED',
-          changedByUserId: user?.userId || null,
-          metadata: {
-            oldStatus: oldEnquiryData.status,
-            newStatus: normalizedDto.status,
-            updatedByName: user?.name,
-          },
-        })
+      this.enquiryActivityService
+        .logPriceChange(id, oldEnquiryData, normalizedDto, user)
         .catch((err) =>
           this.logger.error(
-            `[Activity] Failed to log status change for ${id}: ${err?.message}`,
+            `[Activity] Failed to log price change for ${id}: ${err?.message}`,
           ),
-        );
-    }
+        ),
+      statusChanged
+        ? this.enquiryActivityService
+            .createActivity({
+              enquiryId: id,
+              activityType: 'STATUS_CHANGED',
+              changedByUserId: user?.userId || null,
+              metadata: {
+                oldStatus: oldEnquiryData.status,
+                newStatus: normalizedDto.status,
+                updatedByName: user?.name,
+              },
+            })
+            .catch((err) =>
+              this.logger.error(
+                `[Activity] Failed to log status change for ${id}: ${err?.message}`,
+              ),
+            )
+        : Promise.resolve(),
+    ]);
 
     // ── Transport Management Real-Time Notifications ──────────────────────────
     this.notifyTransportTeam(

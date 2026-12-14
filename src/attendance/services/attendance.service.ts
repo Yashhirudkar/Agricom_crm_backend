@@ -110,33 +110,33 @@ export class AttendanceService {
     const { todayDateStr, minutesOfDay, jsDay } =
       this.helperService.getLocalTimeDetails(timezone);
 
-    // Holiday Check
-    const holiday = await this.holidayModel.findOne({
-      where: { holidayDate: todayDateStr, isActive: true },
-      include: [
-        {
-          model: HolidayCompany,
-          where: { companyId },
-          required: true,
-        },
-      ],
-    });
+    const targetShiftId = dto.shiftId || employee.shiftId;
+
+    // Holiday Check, HR Policy, and Shift lookup are independent — run concurrently
+    const [holiday, policy, loadedShift] = await Promise.all([
+      this.holidayModel.findOne({
+        where: { holidayDate: todayDateStr, isActive: true },
+        include: [
+          {
+            model: HolidayCompany,
+            where: { companyId },
+            required: true,
+          },
+        ],
+      }),
+      this.policyModel.findOne({ where: { companyId } }),
+      targetShiftId
+        ? this.shiftModel.findOne({ where: { id: targetShiftId, companyId } })
+        : Promise.resolve(null),
+    ]);
+
     if (holiday) {
       throw new BadRequestException(
         `Check-in blocked: today (${todayDateStr}) is a company holiday: ${holiday.title}`,
       );
     }
 
-    // Resolve Shift details
-    const targetShiftId = dto.shiftId || employee.shiftId;
-    let shift: any = null;
-    const policy = await this.policyModel.findOne({ where: { companyId } });
-
-    if (targetShiftId) {
-      shift = await this.shiftModel.findOne({
-        where: { id: targetShiftId, companyId },
-      });
-    }
+    let shift: any = loadedShift;
 
     if (!shift) {
       if (!policy) {

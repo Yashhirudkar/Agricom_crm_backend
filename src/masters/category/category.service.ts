@@ -11,9 +11,12 @@ import { UpdateCategoryDto } from './dto/update-category.dto';
 import { QueryCategoryDto } from './dto/query-category.dto';
 import { DeletionValidatorService } from '../deletion-validator.service';
 import { AuditService } from '../../audit/services/audit.service';
+import { TtlCache } from '../../common/utils/ttl-cache';
 
 @Injectable()
 export class CategoryService {
+  private readonly listCache = new TtlCache<any>(120_000, 100);
+
   constructor(
     @InjectModel(Category)
     private readonly categoryModel: typeof Category,
@@ -35,15 +38,24 @@ export class CategoryService {
       );
     }
 
-    return this.categoryModel.create({
+    const created = await this.categoryModel.create({
       ...dto,
       name: normalizedName,
       companyId,
     });
+    this.listCache.clear();
+    return created;
   }
 
   async findAll(query: QueryCategoryDto & { companyId?: number }) {
     const { search, isActive, page = 1, limit = 10 } = query;
+    const cacheKey = !search
+      ? `list:${query.companyId ?? 'all'}:${isActive ?? 'all'}:${page}:${limit}`
+      : null;
+    if (cacheKey) {
+      const cached = this.listCache.get(cacheKey);
+      if (cached) return cached;
+    }
     const offset = (page - 1) * limit;
 
     const whereClause: any = {};
@@ -63,13 +75,17 @@ export class CategoryService {
       order: [['createdAt', 'DESC']],
     });
 
-    return {
+    const result = {
       data: rows,
       total: count,
       page: Number(page),
       limit: Number(limit),
       totalPages: Math.ceil(count / limit),
     };
+    if (cacheKey) {
+      this.listCache.set(cacheKey, result);
+    }
+    return result;
   }
 
   async findOne(id: number, companyId?: number): Promise<Category> {
@@ -119,6 +135,7 @@ export class CategoryService {
     }
 
     await category.update(dto);
+    this.listCache.clear();
     return category.reload();
   }
 
@@ -126,6 +143,7 @@ export class CategoryService {
     const category = await this.findOneAnyState(id, user?.companyId);
     const oldIsActive = category.isActive;
     await category.update({ isActive: true });
+    this.listCache.clear();
 
     await this.auditService.writeLog({
       clientId: user.clientId || null,
@@ -144,6 +162,7 @@ export class CategoryService {
   async remove(id: number, reason?: string, user?: any): Promise<Category> {
     const category = await this.findOneActive(id, user?.companyId);
     await category.update({ isActive: false });
+    this.listCache.clear();
 
     if (user) {
       await this.auditService.writeLog({
@@ -178,6 +197,7 @@ export class CategoryService {
     };
 
     await category.destroy();
+    this.listCache.clear();
 
     await this.auditService.writeLog({
       clientId: user.clientId || null,

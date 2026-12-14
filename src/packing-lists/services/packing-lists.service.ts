@@ -12,6 +12,7 @@ import { PackingListStuffingGroup } from '../models/packing-list-stuffing-group.
 import { PackingListNumberService } from './packing-list-number.service';
 import { ExportInvoicesService } from '../../export-invoices/services/export-invoices.service';
 import { SignatureProviderService } from '../../export-invoices/services/signature-provider.service';
+import { InvoiceLockService } from '../../export-invoices/services/invoice-lock.service';
 import { CreatePackingListDto } from '../dto/create-packing-list.dto';
 import { UpdatePackingListDto } from '../dto/update-packing-list.dto';
 import { QueryPackingListDto } from '../dto/query-packing-list.dto';
@@ -56,10 +57,96 @@ export class PackingListsService {
     @Optional()
     @InjectModel(PackingListStuffingGroup)
     private readonly packingListStuffingGroupModel?: typeof PackingListStuffingGroup,
+    @Optional()
+    private readonly invoiceLockService?: InvoiceLockService,
   ) {}
 
+  private extractPackingListLockTargets(pl: any): {
+    shipmentIds: number[];
+    stuffingIds: number[];
+    stuffingGroupIds: number[];
+  } {
+    const shipmentIds = Array.from(
+      new Set(
+        [
+          pl?.shipmentId,
+          ...(Array.isArray(pl?.shipmentIds) ? pl.shipmentIds : []),
+          ...(Array.isArray(pl?.stuffingGroupLink?.shipmentIds)
+            ? pl.stuffingGroupLink.shipmentIds
+            : []),
+          ...(Array.isArray(pl?.metadata?.shipmentIds)
+            ? pl.metadata.shipmentIds
+            : []),
+        ]
+          .map(Number)
+          .filter((id) => Number.isSafeInteger(id) && id > 0),
+      ),
+    );
+    const stuffingIds = Array.from(
+      new Set(
+        [
+          ...(Array.isArray(pl?.stuffingIds) ? pl.stuffingIds : []),
+          ...(Array.isArray(pl?.metadata?.stuffingIds)
+            ? pl.metadata.stuffingIds
+            : []),
+        ]
+          .map(Number)
+          .filter((id) => Number.isSafeInteger(id) && id > 0),
+      ),
+    );
+    const stuffingGroupIds = Array.from(
+      new Set(
+        [
+          pl?.stuffingGroupId,
+          pl?.stuffingGroupLink?.stuffingGroupId,
+          pl?.metadata?.stuffingGroupId,
+          ...(Array.isArray(pl?.executionGroupIds)
+            ? pl.executionGroupIds
+            : []),
+          ...(Array.isArray(pl?.metadata?.executionGroupIds)
+            ? pl.metadata.executionGroupIds
+            : []),
+        ]
+          .map(Number)
+          .filter((id) => Number.isSafeInteger(id) && id > 0),
+      ),
+    );
+    return { shipmentIds, stuffingIds, stuffingGroupIds };
+  }
+
+  private async assertPackingListUnlockedByInvoice(
+    pl: any,
+    action: string,
+    user?: any,
+    transaction?: Transaction,
+  ): Promise<void> {
+    if (!this.invoiceLockService || !pl) return;
+    const targets = this.extractPackingListLockTargets(pl);
+    if (
+      targets.shipmentIds.length === 0 &&
+      targets.stuffingIds.length === 0 &&
+      targets.stuffingGroupIds.length === 0
+    ) {
+      return;
+    }
+    await this.invoiceLockService.assertUnlockedByInvoice({
+      ...targets,
+      module: 'packing_lists',
+      entityType: 'PackingList',
+      entityId: pl?.id ? Number(pl.id) : null,
+      action,
+      errorMessage: 'Packing List cannot be modified after Invoice generation.',
+      user,
+      transaction,
+    });
+  }
+
   private hasValidPackingListRecord(pl: any): boolean {
-    return Boolean(pl?.id);
+    if (!pl?.id) return false;
+    const status = String(pl?.status || '')
+      .trim()
+      .toUpperCase();
+    return status !== 'CANCELLED';
   }
 
   private roundWeight(val: number): number {
@@ -181,16 +268,23 @@ export class PackingListsService {
     basePayload: any,
     stuffingRecords: any[],
     stuffingGroup?: StuffingExecutionGroup | null,
+    options?: { skipNumberPreview?: boolean },
   ) {
     const companyId = basePayload?.companyId ?? null;
     const exportCommercialCode =
       basePayload?.exportCommercialCode ||
       basePayload?.sellerOrderNo ||
       'SC000000';
-    const nextNumberInfo = await this.packingListNumberService.previewNextNumber(
-      companyId,
-      exportCommercialCode,
-    );
+    const nextNumberInfo = options?.skipNumberPreview
+      ? {
+          packingListNumber: undefined,
+          sequenceNumber: undefined,
+          isManualFirstSequence: false,
+        }
+      : await this.packingListNumberService.previewNextNumber(
+          companyId,
+          exportCommercialCode,
+        );
 
     const totalQty = this.roundWeight(
       Number(basePayload?.totalQuantity || 0) ||
@@ -324,12 +418,37 @@ export class PackingListsService {
 
     const links = await this.packingListStuffingGroupModel.findAll({
       where: { stuffingGroupId: Number(stuffingGroupId) },
+      attributes: ['id', 'packingListId'],
       order: [['id', 'ASC']],
       ...(transaction ? { transaction } : {}),
     });
-    for (const link of links || []) {
-      const plId = Number((link as any)?.packingListId);
-      if (!plId) continue;
+    const plIds = Array.from(
+      new Set(
+        (links || [])
+          .map((link: any) => Number(link?.packingListId))
+          .filter((id) => id > 0),
+      ),
+    );
+    if (plIds.length === 0) return null;
+
+    if (typeof this.packingListModel?.findAll === 'function') {
+      const candidates = await this.packingListModel.findAll({
+        where: { id: { [Op.in]: plIds } },
+        ...(transaction ? { transaction } : {}),
+      });
+      const byId = new Map<number, PackingList>(
+        (candidates || []).map((pl: any) => [Number(pl.id), pl]),
+      );
+      for (const plId of plIds) {
+        const existing = byId.get(plId);
+        if (existing && this.hasValidPackingListRecord(existing)) {
+          return existing;
+        }
+      }
+      return null;
+    }
+
+    for (const plId of plIds) {
       const existing = await this.packingListModel.findByPk(
         plId,
         transaction ? { transaction } : undefined,
@@ -367,68 +486,96 @@ export class PackingListsService {
       }
     };
 
-    for (const gId of stuffingGroupIds) {
-      const grpPl = await this.findExistingPackingListForStuffingGroup(
-        gId,
-        params.transaction,
+    if (
+      stuffingGroupIds.length > 0 &&
+      this.packingListStuffingGroupModel &&
+      typeof this.packingListStuffingGroupModel.findAll === 'function' &&
+      typeof this.packingListModel?.findAll === 'function'
+    ) {
+      const groupLinks = await this.packingListStuffingGroupModel.findAll({
+        where: { stuffingGroupId: { [Op.in]: stuffingGroupIds } },
+        attributes: ['id', 'packingListId', 'stuffingGroupId'],
+        order: [['id', 'ASC']],
+        ...txOpt,
+      });
+      const grpPlIds = Array.from(
+        new Set(
+          (groupLinks || [])
+            .map((l: any) => Number(l?.packingListId))
+            .filter((id) => id > 0),
+        ),
       );
-      if (grpPl) collectPackingList(grpPl);
+      if (grpPlIds.length > 0) {
+        const grpPls = await this.packingListModel.findAll({
+          where: { id: { [Op.in]: grpPlIds } },
+          order: [['id', 'ASC']],
+          ...txOpt,
+        });
+        for (const pl of grpPls || []) {
+          collectPackingList(pl);
+        }
+      }
+    } else {
+      for (const gId of stuffingGroupIds) {
+        const grpPl = await this.findExistingPackingListForStuffingGroup(
+          gId,
+          params.transaction,
+        );
+        if (grpPl) collectPackingList(grpPl);
+      }
     }
 
     const seq = (this.packingListModel as any)?.sequelize;
     if (seq && typeof seq.query === 'function') {
+      const sqlQueries: Array<Promise<any>> = [];
       if (shipmentIds.length > 0) {
-        const [groupRows]: any = await seq.query(
-          `SELECT pl.*
-           FROM packing_list_stuffing_groups plsg
-           INNER JOIN packing_lists pl ON pl.id = plsg.packing_list_id
-           WHERE jsonb_typeof(plsg.shipment_ids) = 'array'
-             AND EXISTS (
-               SELECT 1
-               FROM jsonb_array_elements_text(plsg.shipment_ids) AS elem(val)
-               WHERE elem.val ~ '^[0-9]+$' AND elem.val::int IN (:shipmentIds)
-             )
-           ORDER BY pl.id ASC`,
-          { replacements: { shipmentIds }, ...txOpt },
+        sqlQueries.push(
+          seq.query(
+            `SELECT pl.*
+             FROM packing_list_stuffing_groups plsg
+             INNER JOIN packing_lists pl ON pl.id = plsg.packing_list_id
+             WHERE UPPER(COALESCE(pl.status, '')) <> 'CANCELLED'
+               AND jsonb_typeof(plsg.shipment_ids) = 'array'
+               AND EXISTS (
+                 SELECT 1
+                 FROM jsonb_array_elements_text(plsg.shipment_ids) AS elem(val)
+                 WHERE elem.val ~ '^[0-9]+$' AND elem.val::int IN (:shipmentIds)
+               )
+             ORDER BY pl.id ASC`,
+            { replacements: { shipmentIds }, ...txOpt },
+          ),
+          seq.query(
+            `SELECT *
+             FROM packing_lists
+             WHERE UPPER(COALESCE(status, '')) <> 'CANCELLED'
+               AND shipment_id IN (:shipmentIds)
+             ORDER BY id ASC`,
+            { replacements: { shipmentIds }, ...txOpt },
+          ),
         );
-        for (const r of Array.isArray(groupRows) ? groupRows : []) {
-          collectPackingList({
-            ...r,
-            packingListNumber: r.packing_list_number ?? r.packingListNumber,
-            shipmentId: r.shipment_id ?? r.shipmentId,
-          });
-        }
-
-        const [directRows]: any = await seq.query(
-          `SELECT *
-           FROM packing_lists
-           WHERE shipment_id IN (:shipmentIds)
-           ORDER BY id ASC`,
-          { replacements: { shipmentIds }, ...txOpt },
-        );
-        for (const r of Array.isArray(directRows) ? directRows : []) {
-          collectPackingList({
-            ...r,
-            packingListNumber: r.packing_list_number ?? r.packingListNumber,
-            shipmentId: r.shipment_id ?? r.shipmentId,
-          });
-        }
       }
 
       if (stuffingIds.length > 0) {
-        const [stRows]: any = await seq.query(
-          `SELECT *
-           FROM packing_lists
-           WHERE jsonb_typeof(metadata->'stuffingIds') = 'array'
-             AND EXISTS (
-               SELECT 1
-               FROM jsonb_array_elements_text(metadata->'stuffingIds') AS elem(val)
-               WHERE elem.val ~ '^[0-9]+$' AND elem.val::int IN (:stuffingIds)
-             )
-           ORDER BY id ASC`,
-          { replacements: { stuffingIds }, ...txOpt },
+        sqlQueries.push(
+          seq.query(
+            `SELECT *
+             FROM packing_lists
+             WHERE UPPER(COALESCE(status, '')) <> 'CANCELLED'
+               AND jsonb_typeof(metadata->'stuffingIds') = 'array'
+               AND EXISTS (
+                 SELECT 1
+                 FROM jsonb_array_elements_text(metadata->'stuffingIds') AS elem(val)
+                 WHERE elem.val ~ '^[0-9]+$' AND elem.val::int IN (:stuffingIds)
+               )
+             ORDER BY id ASC`,
+            { replacements: { stuffingIds }, ...txOpt },
+          ),
         );
-        for (const r of Array.isArray(stRows) ? stRows : []) {
+      }
+
+      const sqlResults = await Promise.all(sqlQueries);
+      for (const [rows] of sqlResults) {
+        for (const r of Array.isArray(rows) ? rows : []) {
           collectPackingList({
             ...r,
             packingListNumber: r.packing_list_number ?? r.packingListNumber,
@@ -446,7 +593,10 @@ export class PackingListsService {
       typeof this.packingListModel?.findAll === 'function'
     ) {
       const directPls = await this.packingListModel.findAll({
-        where: { shipmentId: { [Op.in]: shipmentIds } },
+        where: {
+          shipmentId: { [Op.in]: shipmentIds },
+          status: { [Op.ne]: 'Cancelled' },
+        },
         ...txOpt,
       });
       for (const pl of directPls || []) {
@@ -510,22 +660,18 @@ export class PackingListsService {
       }
     }
 
-    const basePayload = await this.exportInvoicesService.initFromShipment(
-      shipmentId,
-      user,
-    );
-
-    let stuffing: ShipmentStuffing | null = null;
-    if (typeof this.stuffingModel?.findOne === 'function') {
-      stuffing = await this.stuffingModel.findOne({
-        where: { shipmentId },
-      });
-    }
+    const [basePayload, stuffing] = await Promise.all([
+      this.exportInvoicesService.initFromShipment(shipmentId, user),
+      typeof this.stuffingModel?.findOne === 'function'
+        ? this.stuffingModel.findOne({ where: { shipmentId } })
+        : Promise.resolve(null),
+    ]);
 
     return this.transformInvoiceInitToPackingList(
       basePayload,
       stuffing ? [stuffing] : [],
       null,
+      { skipNumberPreview: Boolean(options?.forRegenerate) },
     );
   }
 
@@ -628,6 +774,7 @@ export class PackingListsService {
       basePayload,
       Array.from(stuffingByShipmentId.values()),
       group,
+      { skipNumberPreview: Boolean(options?.forRegenerate) },
     );
   }
 
@@ -1598,6 +1745,9 @@ export class PackingListsService {
         }
       }
 
+      let plLineageShipments: any[] = [];
+      let plLineageContract: any = null;
+      let plLineageStuffings: any[] = [];
       if (effectivePrimaryShipmentId) {
         const primaryShipment = await this.shipmentModel.findByPk(
           effectivePrimaryShipmentId,
@@ -1620,9 +1770,48 @@ export class PackingListsService {
           );
         }
         resolvedSalesContractId = shipmentContractId || null;
+        plLineageShipments = [primaryShipment];
+        if (typeof this.stuffingModel?.findOne === 'function') {
+          const st = await this.stuffingModel.findOne({
+            where: { shipmentId: effectivePrimaryShipmentId },
+            ...txFindOpts,
+          });
+          if (st) plLineageStuffings = [st];
+        }
       }
+      if (
+        !plLineageContract &&
+        resolvedSalesContractId &&
+        typeof this.contractModel?.findByPk === 'function'
+      ) {
+        plLineageContract = await this.contractModel
+          .findByPk(resolvedSalesContractId, txFindOpts)
+          .catch(() => null);
+      }
+      const plLineageMeta =
+        typeof this.exportInvoicesService?.buildLineageMetadata === 'function'
+          ? this.exportInvoicesService.buildLineageMetadata({
+              contract: plLineageContract,
+              shipments: plLineageShipments,
+              stuffingRecords: plLineageStuffings,
+              stuffingGroup: dto.stuffingGroupId
+                ? { id: dto.stuffingGroupId }
+                : undefined,
+              existingMetadata: dto.metadata,
+            })
+          : {};
+      const resolvedPlBuyerOrderNo =
+        plLineageMeta.enquiryNo &&
+        (!dto.buyerOrderNo ||
+          /^ENQ-[0-9a-f]{8}$/i.test(String(dto.buyerOrderNo).trim()))
+          ? plLineageMeta.enquiryNo
+          : dto.buyerOrderNo ||
+            (plLineageMeta.enquiryId
+              ? `ENQ-${plLineageMeta.enquiryId}`
+              : null);
 
       const resolvedMetadata = {
+        ...plLineageMeta,
         ...(dto.metadata || {}),
         ...(businessRef ? { businessReference: businessRef } : {}),
         ...(dto.placeOfReceiptByPreCarrier
@@ -1652,6 +1841,12 @@ export class PackingListsService {
 
       // Overwrite existing Packing List cleanly if overwrite=true
       if (existingTargetToOverwrite) {
+        await this.assertPackingListUnlockedByInvoice(
+          existingTargetToOverwrite,
+          'OVERWRITE_PACKING_LIST',
+          user,
+          transaction,
+        );
         const targetRecord =
           typeof existingTargetToOverwrite.update === 'function'
             ? existingTargetToOverwrite
@@ -1734,6 +1929,36 @@ export class PackingListsService {
             },
             txFindOpts,
           );
+          if (
+            isGroupedPackingList &&
+            this.packingListStuffingGroupModel &&
+            typeof this.packingListStuffingGroupModel.findOne === 'function' &&
+            typeof this.packingListStuffingGroupModel.create === 'function'
+          ) {
+            const existingLink =
+              await this.packingListStuffingGroupModel.findOne({
+                where: { packingListId: targetRecord.id },
+                ...txFindOpts,
+              });
+            if (existingLink && typeof existingLink.update === 'function') {
+              await existingLink.update(
+                {
+                  stuffingGroupId: dto.stuffingGroupId || null,
+                  shipmentIds: resolvedGroupShipmentIds,
+                },
+                txFindOpts,
+              );
+            } else if (!existingLink) {
+              await this.packingListStuffingGroupModel.create(
+                {
+                  packingListId: targetRecord.id,
+                  stuffingGroupId: dto.stuffingGroupId || null,
+                  shipmentIds: resolvedGroupShipmentIds,
+                } as any,
+                txFindOpts,
+              );
+            }
+          }
           return this.findOne(targetRecord.id, user);
         }
       }
@@ -1782,7 +2007,7 @@ export class PackingListsService {
           sellerOrderNo: dto.sellerOrderNo || resolvedContractNumber || null,
           sellerOrderDate: dto.sellerOrderDate || null,
           otherRef: dto.otherRef || null,
-          buyerOrderNo: dto.buyerOrderNo || null,
+          buyerOrderNo: resolvedPlBuyerOrderNo,
           buyerOrderDate: dto.buyerOrderDate || null,
           sellerDetails: dto.sellerDetails || null,
           consigneeDetails: dto.consigneeDetails || null,
@@ -1931,10 +2156,21 @@ export class PackingListsService {
         input.shipmentIds?.length ||
         input.executionGroupIds?.length
       ) {
+        await this.assertPackingListUnlockedByInvoice(
+          input,
+          'REGENERATE_PACKING_LIST',
+          user,
+        );
         return this.generate({ ...input, overwrite: true }, user);
       }
       throw new NotFoundException('Packing List not found for regeneration');
     }
+
+    await this.assertPackingListUnlockedByInvoice(
+      existing,
+      'REGENERATE_PACKING_LIST',
+      user,
+    );
 
     const existingAny = existing as any;
     const executionGroupIds: number[] = Array.isArray(
@@ -2019,7 +2255,7 @@ export class PackingListsService {
       },
     };
 
-    return this.update(existing.id, patch, user);
+    return this.applyUpdatePatch(existing, patch, user);
   }
 
   /**
@@ -2053,31 +2289,33 @@ export class PackingListsService {
       const found = new Set<number>();
       if (seqForSearch && typeof seqForSearch.query === 'function') {
         try {
-          const [rowsA]: any = await seqForSearch.query(
-            `SELECT packing_list_id AS id
-             FROM packing_list_stuffing_groups
-             WHERE jsonb_typeof(shipment_ids) = 'array'
-               AND EXISTS (
-                 SELECT 1
-                 FROM jsonb_array_elements_text(shipment_ids) AS elem(val)
-                 WHERE elem.val ~ '^[0-9]+$' AND elem.val::int IN (:cleanIds)
-               )`,
-            { replacements: { cleanIds } },
-          );
+          const [[rowsA], [rowsB]]: any = await Promise.all([
+            seqForSearch.query(
+              `SELECT packing_list_id AS id
+               FROM packing_list_stuffing_groups
+               WHERE jsonb_typeof(shipment_ids) = 'array'
+                 AND EXISTS (
+                   SELECT 1
+                   FROM jsonb_array_elements_text(shipment_ids) AS elem(val)
+                   WHERE elem.val ~ '^[0-9]+$' AND elem.val::int IN (:cleanIds)
+                 )`,
+              { replacements: { cleanIds } },
+            ),
+            seqForSearch.query(
+              `SELECT id
+               FROM packing_lists
+               WHERE jsonb_typeof(metadata->'shipmentIds') = 'array'
+                 AND EXISTS (
+                   SELECT 1
+                   FROM jsonb_array_elements_text(metadata->'shipmentIds') AS elem(val)
+                   WHERE elem.val ~ '^[0-9]+$' AND elem.val::int IN (:cleanIds)
+                 )`,
+              { replacements: { cleanIds } },
+            ),
+          ]);
           for (const r of Array.isArray(rowsA) ? rowsA : []) {
             if (r?.id) found.add(Number(r.id));
           }
-          const [rowsB]: any = await seqForSearch.query(
-            `SELECT id
-             FROM packing_lists
-             WHERE jsonb_typeof(metadata->'shipmentIds') = 'array'
-               AND EXISTS (
-                 SELECT 1
-                 FROM jsonb_array_elements_text(metadata->'shipmentIds') AS elem(val)
-                 WHERE elem.val ~ '^[0-9]+$' AND elem.val::int IN (:cleanIds)
-               )`,
-            { replacements: { cleanIds } },
-          );
           for (const r of Array.isArray(rowsB) ? rowsB : []) {
             if (r?.id) found.add(Number(r.id));
           }
@@ -2127,14 +2365,16 @@ export class PackingListsService {
         where.companyId,
       );
       if (txId && txId !== -1) {
-        const contracts = await this.contractModel.findAll({
-          where: { businessTransactionId: txId },
-          attributes: ['id'],
-        });
-        const shipments = await this.shipmentModel.findAll({
-          where: { businessTransactionId: txId },
-          attributes: ['id'],
-        });
+        const [contracts, shipments] = await Promise.all([
+          this.contractModel.findAll({
+            where: { businessTransactionId: txId },
+            attributes: ['id'],
+          }),
+          this.shipmentModel.findAll({
+            where: { businessTransactionId: txId },
+            attributes: ['id'],
+          }),
+        ]);
         const cIds = contracts.map((c) => c.id);
         const sIds = shipments.map((s) => s.id);
         const mappedIds = await findMappedIdsByShipmentIds(sIds);
@@ -2170,14 +2410,16 @@ export class PackingListsService {
           where.companyId,
         );
         if (txId && txId !== -1) {
-          const contracts = await this.contractModel.findAll({
-            where: { businessTransactionId: txId },
-            attributes: ['id'],
-          });
-          const shipments = await this.shipmentModel.findAll({
-            where: { businessTransactionId: txId },
-            attributes: ['id'],
-          });
+          const [contracts, shipments] = await Promise.all([
+            this.contractModel.findAll({
+              where: { businessTransactionId: txId },
+              attributes: ['id'],
+            }),
+            this.shipmentModel.findAll({
+              where: { businessTransactionId: txId },
+              attributes: ['id'],
+            }),
+          ]);
           const cIds = contracts.map((c) => c.id);
           const sIds = shipments.map((s) => s.id);
           const mappedIds = await findMappedIdsByShipmentIds(sIds);
@@ -2291,6 +2533,20 @@ export class PackingListsService {
       }
     }
 
+    const lockMap =
+      this.invoiceLockService && rows.length > 0
+        ? await this.invoiceLockService.getLockedShipmentMap(
+            Array.from(
+              new Set(
+                rows.flatMap((pl: any) => {
+                  const plainRow = pl.get ? pl.get({ plain: true }) : pl;
+                  return this.extractPackingListLockTargets(plainRow).shipmentIds;
+                }),
+              ),
+            ),
+          )
+        : new Map();
+
     const data = rows.map((pl) => {
       const plain = pl.get({ plain: true });
       const fallbackContract = plain.sellerOrderNo
@@ -2340,10 +2596,44 @@ export class PackingListsService {
           executionGroupIds.length > 1 ||
           plain.metadata?.isMultiShipment,
       );
+      const targets = this.extractPackingListLockTargets({
+        ...plain,
+        stuffingGroupId,
+        shipmentIds: groupShipmentIds,
+      });
+      const lockInfo =
+        targets.shipmentIds.map((sid) => lockMap.get(sid)).find(Boolean) ||
+        null;
 
       return {
         ...plain,
         businessReference: businessRef,
+        enquiryId:
+          plain.metadata?.enquiryId ||
+          plain.salesContract?.enquiryId ||
+          fallbackContract?.enquiryId ||
+          null,
+        logisticsId:
+          plain.metadata?.logisticsId ||
+          plain.shipment?.logisticsId ||
+          null,
+        selectedFreightId:
+          plain.metadata?.selectedFreightId ||
+          plain.shipment?.selectedFreightId ||
+          null,
+        freightQuoteId:
+          plain.metadata?.freightQuoteId ||
+          plain.metadata?.selectedFreightId ||
+          plain.shipment?.selectedFreightId ||
+          null,
+        stuffingGroupId,
+        wagonDetails: Array.isArray(plain.metadata?.wagonDetails)
+          ? plain.metadata.wagonDetails
+          : [],
+        isLockedByInvoice: Boolean(lockInfo?.isLockedByInvoice),
+        lockedByInvoiceId: lockInfo?.lockedByInvoiceId ?? null,
+        lockedByInvoiceNumber: lockInfo?.lockedByInvoiceNumber ?? null,
+        lockedByInvoiceStatus: lockInfo?.lockedByInvoiceStatus ?? null,
         ...(isMultiShipment
           ? {
               isMultiShipment: true,
@@ -2662,6 +2952,82 @@ export class PackingListsService {
       attachField('exportCommercialCode', resolvedCodeForFindOne);
     }
 
+    const oneEnquiryId =
+      plain.metadata?.enquiryId ||
+      plain.salesContract?.enquiryId ||
+      fallbackContract?.enquiryId ||
+      mappedShipments[0]?.salesContract?.enquiryId ||
+      null;
+    const oneLogisticsId =
+      plain.metadata?.logisticsId ||
+      plain.shipment?.logisticsId ||
+      mappedShipments[0]?.logisticsId ||
+      null;
+    const oneSelectedFreightId =
+      plain.metadata?.selectedFreightId ||
+      plain.shipment?.selectedFreightId ||
+      mappedShipments[0]?.selectedFreightId ||
+      null;
+    const oneFreightQuoteId =
+      plain.metadata?.freightQuoteId ||
+      oneSelectedFreightId ||
+      null;
+    const oneWagonDetails = Array.isArray(plain.metadata?.wagonDetails)
+      ? plain.metadata.wagonDetails
+      : [];
+
+    attachField('enquiryId', oneEnquiryId);
+    attachField('logisticsId', oneLogisticsId);
+    attachField('selectedFreightId', oneSelectedFreightId);
+    attachField('freightQuoteId', oneFreightQuoteId);
+    attachField('stuffingGroupId', grpId);
+    attachField('wagonDetails', oneWagonDetails);
+
+    let oneLockInfo: any = null;
+    if (this.invoiceLockService) {
+      const oneTargets = this.extractPackingListLockTargets({
+        ...plain,
+        stuffingGroupId: grpId,
+        shipmentIds: grpShipmentIds,
+        stuffingIds: grpStuffingIds,
+        executionGroupIds,
+      });
+      if (oneTargets.shipmentIds.length > 0) {
+        const lockMap = await this.invoiceLockService.getLockedShipmentMap(
+          oneTargets.shipmentIds,
+        );
+        oneLockInfo =
+          oneTargets.shipmentIds.map((sid) => lockMap.get(sid)).find(Boolean) ||
+          null;
+      } else if (
+        oneTargets.stuffingGroupIds.length > 0 ||
+        oneTargets.stuffingIds.length > 0
+      ) {
+        const blocking =
+          await this.invoiceLockService.findBlockingInvoicesForTargets(
+            oneTargets,
+          );
+        if (blocking.length > 0) {
+          oneLockInfo = {
+            isLockedByInvoice: true,
+            lockedByInvoiceId: Number(blocking[0].id),
+            lockedByInvoiceNumber: String(blocking[0].invoiceNumber || ''),
+            lockedByInvoiceStatus: String(blocking[0].status || 'Draft'),
+          };
+        }
+      }
+    }
+    attachField('isLockedByInvoice', Boolean(oneLockInfo?.isLockedByInvoice));
+    attachField('lockedByInvoiceId', oneLockInfo?.lockedByInvoiceId ?? null);
+    attachField(
+      'lockedByInvoiceNumber',
+      oneLockInfo?.lockedByInvoiceNumber ?? null,
+    );
+    attachField(
+      'lockedByInvoiceStatus',
+      oneLockInfo?.lockedByInvoiceStatus ?? null,
+    );
+
     if (isMulti) {
       attachField('isMultiShipment', true);
       attachField('stuffingGroupId', grpId);
@@ -2682,6 +3048,20 @@ export class PackingListsService {
    */
   async update(id: number, dto: UpdatePackingListDto, user?: any) {
     const packingList = await this.findOne(id, user);
+    await this.assertPackingListUnlockedByInvoice(
+      packingList,
+      'UPDATE_PACKING_LIST',
+      user,
+    );
+    return this.applyUpdatePatch(packingList, dto, user);
+  }
+
+  private async applyUpdatePatch(
+    packingList: any,
+    dto: UpdatePackingListDto,
+    user?: any,
+  ) {
+    const id = Number(packingList.id);
     if (
       dto.salesContractId !== undefined &&
       Number(dto.salesContractId || 0) !==
@@ -2813,6 +3193,11 @@ export class PackingListsService {
 
   async remove(id: number, user?: any) {
     const packingList = await this.findOne(id, user);
+    await this.assertPackingListUnlockedByInvoice(
+      packingList,
+      'DELETE_PACKING_LIST',
+      user,
+    );
     await packingList.destroy();
     return {
       success: true,

@@ -44,6 +44,8 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
 
     const session = await this.userSessionModel.findOne({
       where: { sessionId: payload.sessionId, isRevoked: false },
+      attributes: ['id'],
+      raw: true,
     });
 
     if (!session) {
@@ -75,12 +77,13 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
           );
         }
       } else {
-        // Normal user validation
+        // Normal user validation (also resolves roleId/isActive so PermissionsGuard avoids re-querying)
         const userCompanyCheck = (await this.userSessionModel.sequelize.query(
           `
-          SELECT uc."companyId", c."clientId"
+          SELECT uc."companyId", uc."roleId", c."clientId", r."isActive" AS "roleIsActive"
           FROM "user_companies" uc
           JOIN "companies" c ON c.id = uc."companyId"
+          LEFT JOIN "roles" r ON r.id = uc."roleId"
           WHERE uc."userId" = :userId 
             AND uc."companyId" = :companyId 
             AND uc.status = 'Active' 
@@ -99,6 +102,12 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         if (userCompanyCheck && userCompanyCheck.length > 0) {
           validCompanyId = parsedCompanyId;
           payload.clientId = userCompanyCheck[0].clientId;
+          req._verifiedCompanyRole = {
+            userId: payload.userId,
+            companyId: parsedCompanyId,
+            roleId: userCompanyCheck[0].roleId ?? null,
+            roleIsActive: Boolean(userCompanyCheck[0].roleIsActive),
+          };
         } else {
           throw new UnauthorizedException(
             'You do not have access to this company or it is inactive.',

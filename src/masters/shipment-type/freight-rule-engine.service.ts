@@ -219,15 +219,13 @@ export function evaluateFreightRequired(
     const matrixResult = lookupFreightMatrix(scCode, pcCode);
     const reason = `Compatibility Matrix: SC ${scCode} x PC ${pcCode} = ${matrixResult ? 'YES' : 'NO'}.`;
 
-    if (scCode === 'FCA' && pcCode === 'FCA') {
-      console.debug('[FreightCompatibilityMatrix]', {
-        shipmentId: shipmentId ?? null,
-        salesContractIncoterm: scCode,
-        purchaseContractIncoterm: pcCode,
-        matrixResult,
-        freightRequired: matrixResult,
-      });
-    }
+    console.debug('[FreightCompatibilityMatrix]', {
+      shipmentId,
+      salesContractIncoterm: scCode,
+      purchaseContractIncoterm: pcCode,
+      matrixResult,
+      freightRequired: matrixResult,
+    });
 
     return {
       matrixResult,

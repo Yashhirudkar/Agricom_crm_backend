@@ -85,6 +85,8 @@ export class CompanyHrPoliciesService implements OnModuleInit {
     let policy = await this.policyModel.findOne({ where: { companyId } });
 
     const t = await this.policyModel.sequelize.transaction();
+    let resultPolicy: CompanyHrPolicy;
+    let auditPayload: any = null;
     try {
       if (!policy) {
         policy = await this.policyModel.create(
@@ -96,8 +98,16 @@ export class CompanyHrPoliciesService implements OnModuleInit {
           { transaction: t },
         );
 
+        await policy.reload({
+          include: [
+            { model: User, as: 'updater', attributes: ['id', 'name', 'email'] },
+          ],
+          transaction: t,
+        });
+        resultPolicy = policy;
+
         if (actor) {
-          await this.auditService.writeDiffLog({
+          auditPayload = {
             clientId: actor.clientId,
             companyId,
             userId: actor.userId,
@@ -107,7 +117,7 @@ export class CompanyHrPoliciesService implements OnModuleInit {
             newRecord: policy,
             ipAddress: actor.ipAddress,
             userAgent: actor.userAgent,
-          });
+          };
         }
       } else {
         const oldRecord = policy.toJSON();
@@ -124,10 +134,12 @@ export class CompanyHrPoliciesService implements OnModuleInit {
           include: [
             { model: User, as: 'updater', attributes: ['id', 'name', 'email'] },
           ],
+          transaction: t,
         });
+        resultPolicy = updated;
 
         if (actor) {
-          await this.auditService.writeDiffLog({
+          auditPayload = {
             clientId: actor.clientId,
             companyId,
             userId: actor.userId,
@@ -138,15 +150,19 @@ export class CompanyHrPoliciesService implements OnModuleInit {
             newRecord: updated,
             ipAddress: actor.ipAddress,
             userAgent: actor.userAgent,
-          });
+          };
         }
       }
 
       await t.commit();
-      return this.getHrPolicies(companyId);
     } catch (err) {
       await t.rollback();
       throw err;
     }
+
+    if (auditPayload) {
+      await this.auditService.writeDiffLog(auditPayload);
+    }
+    return resultPolicy;
   }
 }

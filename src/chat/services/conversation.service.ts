@@ -66,34 +66,34 @@ export class ConversationService {
   }
 
   private async repairInvalidDMs() {
-    console.log(
-      '[ConversationService] Starting DM verification and repair routine...',
-    );
+    if (this.conversationModel.sequelize) {
+      const [invalidRows]: any = await this.conversationModel.sequelize.query(
+        `DELETE FROM conversations c
+         WHERE c.type = :directType
+           AND (
+             SELECT COUNT(*) FROM conversation_members cm WHERE cm."conversationId" = c.id
+           ) < 2
+         RETURNING c.id`,
+        { replacements: { directType: ConversationType.DIRECT } },
+      );
+      if (Array.isArray(invalidRows) && invalidRows.length > 0) {
+        console.warn(
+          `[ConversationService] Deleted ${invalidRows.length} invalid DM conversations.`,
+        );
+      }
+      return;
+    }
+
     const directConvs = await this.conversationModel.findAll({
       where: { type: ConversationType.DIRECT },
-      include: [ConversationMember],
+      include: [{ model: ConversationMember, attributes: ['id'] }],
     });
 
-    let deletedCount = 0;
     for (const conv of directConvs) {
       const members = conv.members || [];
       if (members.length < 2) {
         await conv.destroy({ force: true });
-        deletedCount++;
-        console.log(
-          `[ConversationService] Deleted invalid DM conversation #${conv.id} with ${members.length} members.`,
-        );
       }
-    }
-
-    if (deletedCount > 0) {
-      console.log(
-        `[ConversationService] DM verification complete. Deleted ${deletedCount} broken DM conversations.`,
-      );
-    } else {
-      console.log(
-        '[ConversationService] DM verification complete. All DM conversations are valid.',
-      );
     }
   }
   constructor(
@@ -477,7 +477,9 @@ export class ConversationService {
         },
         {
           model: ConversationMember,
+          separate: true,
           attributes: [
+            'conversationId',
             'userId',
             'role',
             'isMuted',
@@ -618,7 +620,9 @@ export class ConversationService {
       include: [
         {
           model: ConversationMember,
+          separate: true,
           attributes: [
+            'conversationId',
             'userId',
             'role',
             'isMuted',
@@ -666,7 +670,6 @@ export class ConversationService {
         },
       ],
       order: [['updatedAt', 'DESC']],
-      distinct: true,
     });
 
     const data = await Promise.all(
@@ -744,6 +747,17 @@ export class ConversationService {
     };
   }
 
+  async getTypingVisibility(
+    conversationId: number,
+    companyId: number,
+  ): Promise<{ id: number; typingVisibility: string } | null> {
+    return this.conversationModel.findOne({
+      where: { id: conversationId, companyId },
+      attributes: ['id', 'typingVisibility'],
+      raw: true,
+    }) as any;
+  }
+
   async getConversationById(
     conversationId: number,
     companyId: number,
@@ -760,7 +774,9 @@ export class ConversationService {
         },
         {
           model: ConversationMember,
+          separate: true,
           attributes: [
+            'conversationId',
             'userId',
             'role',
             'isMuted',

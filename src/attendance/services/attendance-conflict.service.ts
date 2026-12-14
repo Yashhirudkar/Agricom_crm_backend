@@ -496,7 +496,7 @@ export class AttendanceConflictService {
   ): Promise<void> {
     try {
       const employee = await this.employeeModel.findByPk(employeeId, {
-        include: [{ model: User, as: 'user', attributes: ['id'] }],
+        include: [{ model: User, as: 'user', attributes: ['id', 'clientId'] }],
       });
       const employeeName = employee
         ? `${employee.firstName} ${employee.lastName}`
@@ -523,19 +523,33 @@ export class AttendanceConflictService {
       }
 
       // 2. Notify HR/Admin users who hold override permissions
+      const empClientId = (employee?.user as any)?.clientId;
       const usersToNotify = await this.userModel.findAll({
         where: {
           isActive: true,
+          ...(empClientId ? { clientId: empClientId } : {}),
         },
+        attributes: ['id', 'email'],
         include: [
           {
             model: Role,
+            attributes: ['id', 'name'],
+            where: { name: ['Admin', 'Client Admin'] },
             required: false,
           },
           {
             model: UserCompany,
+            attributes: ['id'],
             required: false,
-            include: [{ model: Role, as: 'role' }],
+            include: [
+              {
+                model: Role,
+                as: 'role',
+                attributes: ['id', 'name'],
+                where: { name: ['Admin', 'Client Admin'] },
+                required: false,
+              },
+            ],
           },
         ],
       });

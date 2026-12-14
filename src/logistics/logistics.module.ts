@@ -34,6 +34,7 @@ import { MonthlyStockSummaryController } from './controllers/monthly-stock-summa
 import { AttachmentsModule } from '../attachments/modules/attachments.module';
 import { AuditModule } from '../audit/modules/audit.module';
 import { RbacModule } from '../rbac/modules/rbac.module';
+import { ExportInvoicesModule } from '../export-invoices/export-invoices.module';
 
 @Module({
   imports: [
@@ -64,6 +65,7 @@ import { RbacModule } from '../rbac/modules/rbac.module';
     AttachmentsModule,
     AuditModule,
     RbacModule,
+    ExportInvoicesModule,
     forwardRef(() => SalesContractsModule),
   ],
   providers: [LogisticsService, MonthlyStockSummaryService],

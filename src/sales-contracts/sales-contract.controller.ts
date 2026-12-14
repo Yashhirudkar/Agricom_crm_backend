@@ -48,7 +48,7 @@ export class SalesContractController {
   async findAll(@Query() query: QuerySalesContractDto, @Req() req: any) {
     return await this.service.findAll({
       ...query,
-      companyId: req.user?.companyId,
+      companyId: req.user?.companyId ?? query.companyId,
     });
   }
 

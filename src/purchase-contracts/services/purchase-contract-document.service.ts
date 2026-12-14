@@ -14,6 +14,8 @@ import {
 
 @Injectable()
 export class PurchaseContractDocumentService {
+  private tableEnsured = false;
+
   constructor(
     @InjectModel(PurchaseContractRequiredDocument)
     private readonly docModel: typeof PurchaseContractRequiredDocument,
@@ -208,6 +210,7 @@ export class PurchaseContractDocumentService {
   // ─────────────────────────────────────────────────────────────────────────────
 
   private async ensureTableExists() {
+    if (this.tableEnsured) return;
     await this.sequelize
       .query(
         `
@@ -223,6 +226,9 @@ export class PurchaseContractDocumentService {
       CREATE INDEX IF NOT EXISTS idx_pc_att_pc_id ON purchase_contract_attachments(purchase_contract_id);
     `,
       )
+      .then(() => {
+        this.tableEnsured = true;
+      })
       .catch(() => {});
   }
 

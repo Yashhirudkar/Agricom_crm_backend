@@ -3,6 +3,7 @@ import { InjectModel } from '@nestjs/sequelize';
 import { SidebarFolder } from '../models/sidebar-folder.model';
 import { SidebarItem } from '../models/sidebar-item.model';
 import { SystemAuditService } from './system-audit.service';
+import { invalidateSidebarCache } from './system.service';
 
 @Injectable()
 export class SidebarService {
@@ -115,6 +116,7 @@ export class SidebarService {
         folder,
       });
       await t.commit();
+      invalidateSidebarCache();
       return folder;
     } catch (err) {
       await t.rollback();
@@ -158,6 +160,7 @@ export class SidebarService {
         item,
       });
       await t.commit();
+      invalidateSidebarCache();
       return item;
     } catch (err) {
       await t.rollback();
@@ -191,6 +194,7 @@ export class SidebarService {
       updateData.is_active = dto.is_active;
     }
     await folder.update(updateData);
+    invalidateSidebarCache();
     await this.systemAuditService.logAction(userId, 'SIDEBAR_FOLDER_UPDATE', {
       id,
       dto,
@@ -226,6 +230,7 @@ export class SidebarService {
       updateData.is_active = dto.is_active;
     }
     await item.update(updateData);
+    invalidateSidebarCache();
     await this.systemAuditService.logAction(userId, 'SIDEBAR_ITEM_UPDATE', {
       id,
       dto,
@@ -262,6 +267,7 @@ export class SidebarService {
         newFolderId,
       });
       await t.commit();
+      invalidateSidebarCache();
       return item;
     } catch (err) {
       await t.rollback();
@@ -293,6 +299,7 @@ export class SidebarService {
         updates,
       });
       await t.commit();
+      invalidateSidebarCache();
       return { success: true };
     } catch (err) {
       await t.rollback();
@@ -319,6 +326,7 @@ export class SidebarService {
         name: folder.name,
       });
       await t.commit();
+      invalidateSidebarCache();
       return { success: true };
     } catch (err) {
       await t.rollback();
@@ -339,6 +347,7 @@ export class SidebarService {
         name: item.name,
       });
       await t.commit();
+      invalidateSidebarCache();
       return { success: true };
     } catch (err) {
       await t.rollback();

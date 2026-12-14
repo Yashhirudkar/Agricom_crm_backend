@@ -29,6 +29,8 @@ import { Company } from '../../companies/models/company.model';
 import { PaymentTerm } from '../../masters/payment-term/payment-term.model';
 import { PurchaseContract } from '../../purchase-contracts/models/purchase-contract.model';
 import { PurchaseContractShipment } from '../../purchase-contracts/models/purchase-contract-shipment.model';
+import { Enquiry } from '../../enquiries/models/enquiry.model';
+import { FreightQuote } from '../../logistics/models/freight-quote.model';
 import { BusinessTransaction } from '../../system/models/business-transaction.model';
 import {
   isBusinessReferenceSearch,
@@ -143,17 +145,40 @@ export class ExportInvoicesService {
     const hasTrucks = stuffingRecords.some(
       (item) =>
         Array.isArray(item?.trucks) &&
-        item.trucks.some((truck: any) => String(truck?.truckNo || '').trim()),
+        item.trucks.some((truck: any) =>
+          Boolean(
+            String(
+              truck?.wagonNumber || truck?.wagonNo || truck?.truckNo || '',
+            ).trim(),
+          ),
+        ),
     );
-    const rawMode = String(
-      overrides.shipmentMode ||
-      (hasTrucks
-        ? 'ROAD'
-        : autoData.transportMode ||
-          contract?.originTransportMode ||
-          contract?.transportMode ||
-          ''),
+    const explicitContractMode = String(
+      contract?.originTransportMode ||
+        contract?.destinationTransportMode ||
+        '',
     ).trim();
+    const fallbackContractMode = String(
+      explicitContractMode || contract?.transportMode || '',
+    ).trim();
+    const nonSeaContractMode =
+      explicitContractMode && explicitContractMode.toLowerCase() !== 'sea'
+        ? explicitContractMode
+        : '';
+    const overrideMode = String(overrides.shipmentMode || '').trim();
+    const autoMode = String(autoData.transportMode || '').trim();
+    const rawMode =
+      (overrideMode && overrideMode.toLowerCase() !== 'sea'
+        ? overrideMode
+        : '') ||
+      nonSeaContractMode ||
+      (autoMode && autoMode.toLowerCase() !== 'sea' ? autoMode : '') ||
+      (hasTrucks ? 'ROAD' : '') ||
+      overrideMode ||
+      explicitContractMode ||
+      autoMode ||
+      fallbackContractMode ||
+      '';
     const mode = normalizeTransportMode(rawMode);
 
     let carriageBy = 'ROAD';
@@ -173,6 +198,189 @@ export class ExportInvoicesService {
     };
   }
 
+  public extractWagonDetails(
+    stuffingRecords: any[],
+    shipments: any[] = [],
+  ): Array<{
+    wagonNo: string;
+    wagonName: string;
+    wagonNumber: string;
+    wagonType: string;
+    driver: string;
+    mobile: string;
+    dispatch: string;
+    remarks: string;
+    allocatedWeight: number | null;
+    shipmentId: number | null;
+  }> {
+    const shipmentById = new Map<number, any>(
+      (shipments || []).filter((s) => s?.id).map((s) => [Number(s.id), s]),
+    );
+    const seenKeys = new Set<string>();
+    const result: any[] = [];
+
+    for (const st of stuffingRecords || []) {
+      if (!st || !Array.isArray(st.trucks)) continue;
+      const sh = st.shipmentId ? shipmentById.get(Number(st.shipmentId)) : null;
+      const quotes = Array.isArray(sh?.freightQuotes) ? sh.freightQuotes : [];
+      const prefQuote =
+        quotes.find(
+          (q: any) =>
+            sh?.selectedFreightId &&
+            Number(q.id) === Number(sh.selectedFreightId),
+        ) ||
+        quotes.find((q: any) => q?.isPreferred && !q?.isRejected) ||
+        null;
+
+      for (const t of st.trucks) {
+        const wagonNo = String(t?.wagonNo ?? t?.truckNo ?? '').trim();
+        const wagonName = String(t?.wagonName ?? t?.driver ?? '').trim();
+        const wagonNumber = String(t?.wagonNumber ?? t?.mobile ?? '').trim();
+        const wagonType = String(
+          t?.wagonType ?? t?.vehicleType ?? prefQuote?.wagonType ?? '',
+        ).trim();
+        const dispatch = String(t?.dispatch ?? '').trim();
+        const remarks = String(t?.remarks ?? t?.remark ?? '').trim();
+        const rawAlloc =
+          t?.allocatedWeight !== undefined &&
+          t?.allocatedWeight !== null &&
+          t?.allocatedWeight !== ''
+            ? Number(t.allocatedWeight)
+            : st?.actualLoadingWeight !== undefined &&
+                st?.actualLoadingWeight !== null
+              ? Number(st.actualLoadingWeight)
+              : null;
+
+        if (!wagonNo && !wagonNumber && !wagonName) continue;
+        const dedupeKey = `${wagonNo.toUpperCase()}||${wagonNumber.toUpperCase()}||${wagonName.toUpperCase()}`;
+        if (seenKeys.has(dedupeKey)) continue;
+        seenKeys.add(dedupeKey);
+
+        result.push({
+          wagonNo: wagonNo || wagonNumber,
+          wagonName,
+          wagonNumber,
+          wagonType,
+          driver: wagonName,
+          mobile: wagonNumber,
+          dispatch,
+          remarks,
+          allocatedWeight:
+            rawAlloc !== null && Number.isFinite(rawAlloc) ? rawAlloc : null,
+          shipmentId: st?.shipmentId ? Number(st.shipmentId) : null,
+        });
+      }
+    }
+
+    return result;
+  }
+
+  public buildLineageMetadata(params: {
+    contract?: any;
+    shipments?: any[];
+    stuffingRecords?: any[];
+    stuffingGroup?: any;
+    existingMetadata?: any;
+  }): Record<string, any> {
+    const shipments = (params.shipments || []).filter(Boolean);
+    const contract =
+      params.contract || shipments[0]?.salesContract || null;
+    const meta = params.existingMetadata || {};
+
+    const enquiryId =
+      contract?.enquiryId ||
+      contract?.enquiry?.id ||
+      meta.enquiryId ||
+      null;
+    const enquiryNo =
+      contract?.enquiry?.enquiryNo ||
+      meta.enquiryNo ||
+      null;
+    const salesContractId =
+      contract?.id ||
+      shipments[0]?.salesContractId ||
+      meta.salesContractId ||
+      null;
+
+    const logisticsIds = Array.from(
+      new Set(
+        shipments
+          .map((s: any) => {
+            const quotes = Array.isArray(s?.freightQuotes) ? s.freightQuotes : [];
+            const pref =
+              quotes.find((q: any) => q?.isPreferred && !q?.isRejected) ||
+              quotes[0] ||
+              null;
+            return Number(s?.logisticsId || pref?.logisticsId || 0);
+          })
+          .filter((id: number) => Number.isSafeInteger(id) && id > 0),
+      ),
+    );
+    const freightQuoteIds = Array.from(
+      new Set(
+        shipments
+          .map((s: any) => {
+            const quotes = Array.isArray(s?.freightQuotes) ? s.freightQuotes : [];
+            const pref =
+              quotes.find(
+                (q: any) =>
+                  s?.selectedFreightId &&
+                  Number(q.id) === Number(s.selectedFreightId),
+              ) ||
+              quotes.find((q: any) => q?.isPreferred && !q?.isRejected) ||
+              null;
+            return Number(s?.selectedFreightId || pref?.id || 0);
+          })
+          .filter((id: number) => Number.isSafeInteger(id) && id > 0),
+      ),
+    );
+
+    const stuffingIds = Array.from(
+      new Set(
+        (params.stuffingRecords || [])
+          .map((st: any) => Number(st?.id))
+          .filter((id: number) => Number.isSafeInteger(id) && id > 0),
+      ),
+    );
+    const shipmentIds = shipments
+      .map((s: any) => Number(s?.id))
+      .filter((id: number) => Number.isSafeInteger(id) && id > 0);
+    const wagonDetails = this.extractWagonDetails(
+      params.stuffingRecords || [],
+      shipments,
+    );
+
+    return {
+      ...(enquiryId ? { enquiryId } : {}),
+      ...(enquiryNo ? { enquiryNo } : {}),
+      ...(salesContractId ? { salesContractId: Number(salesContractId) } : {}),
+      ...(shipmentIds[0] ? { shipmentId: shipmentIds[0] } : {}),
+      ...(shipmentIds.length > 0 ? { shipmentIds } : {}),
+      ...(logisticsIds[0] || meta.logisticsId
+        ? { logisticsId: logisticsIds[0] || meta.logisticsId }
+        : {}),
+      ...(logisticsIds.length > 0 ? { logisticsIds } : {}),
+      ...(freightQuoteIds[0] || meta.selectedFreightId
+        ? {
+            selectedFreightId: freightQuoteIds[0] || meta.selectedFreightId,
+            freightQuoteId: freightQuoteIds[0] || meta.freightQuoteId || meta.selectedFreightId,
+          }
+        : {}),
+      ...(freightQuoteIds.length > 0
+        ? { selectedFreightIds: freightQuoteIds, freightQuoteIds }
+        : {}),
+      ...(params.stuffingGroup?.id || meta.stuffingGroupId
+        ? {
+            stuffingGroupId: Number(
+              params.stuffingGroup?.id || meta.stuffingGroupId,
+            ),
+          }
+        : {}),
+      ...(stuffingIds.length > 0 ? { stuffingIds } : {}),
+      ...(wagonDetails.length > 0 ? { wagonDetails } : {}),
+    };
+  }
+
   /**
    * Initializes Export Invoice data automatically mapped from ERP:
    * Sales Contract -> Purchase Contract -> Shipment -> Stuffing Execution -> Invoice
@@ -188,6 +396,7 @@ export class ExportInvoicesService {
             { model: Partner, as: 'seller' },
             { model: Company, as: 'company' },
             { model: PaymentTerm, as: 'paymentTerm' },
+            { model: Enquiry, as: 'enquiry', required: false },
             {
               model: SalesContractItem,
               as: 'items',
@@ -218,6 +427,11 @@ export class ExportInvoicesService {
         {
           model: Company,
           as: 'company',
+        },
+        {
+          model: FreightQuote,
+          as: 'freightQuotes',
+          required: false,
         },
       ],
     });
@@ -282,7 +496,10 @@ export class ExportInvoicesService {
     if (stuffing) {
       if (Array.isArray(stuffing.trucks)) {
         stuffing.trucks.forEach((t: any) => {
-          if (t?.truckNo?.trim()) truckSet.add(t.truckNo.trim());
+          const unitId = String(
+            t?.wagonNo ?? t?.truckNo ?? t?.wagonNumber ?? t?.mobile ?? '',
+          ).trim();
+          if (unitId) truckSet.add(unitId);
         });
       }
       if (Array.isArray(stuffing.containers)) {
@@ -302,6 +519,7 @@ export class ExportInvoicesService {
       stuffingTransport.mode === 'SEA' ||
       stuffingTransport.mode === 'BULK' ||
       stuffingTransport.mode === 'OTHER';
+    const isRailMovement = stuffingTransport.mode === 'RAIL';
     const resolvedTruckNumbers = isShipMovement ? [] : truckNumbers;
     const resolvedContainerNumbers = containerNumbers;
 
@@ -506,8 +724,16 @@ export class ExportInvoicesService {
         ? String(contract.contractDate).split('T')[0]
         : today,
       otherRef: '',
-      buyerOrderNo: contract.enquiryId ? `ENQ-${contract.enquiryId.substring(0, 8)}` : '',
+      buyerOrderNo: (contract.enquiry as any)?.enquiryNo
+        ? (contract.enquiry as any).enquiryNo
+        : contract.enquiryId
+          ? `ENQ-${contract.enquiryId}`
+          : '',
       buyerOrderDate: null,
+      enquiryId: contract.enquiryId || null,
+      logisticsId: shipment.logisticsId || null,
+      selectedFreightId: shipment.selectedFreightId || null,
+      freightQuoteId: shipment.selectedFreightId || null,
       sellerDetails,
       consigneeDetails,
       notifyPartyDetails,
@@ -551,12 +777,21 @@ export class ExportInvoicesService {
         shipmentMode: stuffingTransport.mode,
         vessel: stuffingTransport.vessel,
         voyage: stuffingTransport.voyage,
+        ...this.buildLineageMetadata({
+          contract,
+          shipments: [shipment],
+          stuffingRecords: stuffing ? [stuffing] : [],
+        }),
       },
     };
   }
 
   private hasValidInvoiceRecord(inv: any): boolean {
-    return Boolean(inv?.id);
+    if (!inv?.id) return false;
+    const status = String(inv?.status || '')
+      .trim()
+      .toUpperCase();
+    return status !== 'CANCELLED';
   }
 
   public parseIdList(
@@ -688,12 +923,37 @@ export class ExportInvoicesService {
 
     const links = await this.invoiceStuffingGroupModel.findAll({
       where: { stuffingGroupId: Number(stuffingGroupId) },
+      attributes: ['id', 'exportInvoiceId'],
       order: [['id', 'ASC']],
       ...(transaction ? { transaction } : {}),
     });
-    for (const link of links || []) {
-      const invId = Number((link as any)?.exportInvoiceId);
-      if (!invId) continue;
+    const invIds = Array.from(
+      new Set(
+        (links || [])
+          .map((link: any) => Number(link?.exportInvoiceId))
+          .filter((id) => id > 0),
+      ),
+    );
+    if (invIds.length === 0) return null;
+
+    if (typeof this.invoiceModel?.findAll === 'function') {
+      const candidates = await this.invoiceModel.findAll({
+        where: { id: { [Op.in]: invIds } },
+        ...(transaction ? { transaction } : {}),
+      });
+      const byId = new Map<number, ExportInvoice>(
+        (candidates || []).map((inv: any) => [Number(inv.id), inv]),
+      );
+      for (const invId of invIds) {
+        const existing = byId.get(invId);
+        if (existing && this.hasValidInvoiceRecord(existing)) {
+          return existing;
+        }
+      }
+      return null;
+    }
+
+    for (const invId of invIds) {
       const existing = await this.invoiceModel.findByPk(
         invId,
         transaction ? { transaction } : undefined,
@@ -731,68 +991,96 @@ export class ExportInvoicesService {
       }
     };
 
-    for (const gId of stuffingGroupIds) {
-      const grpInv = await this.findExistingInvoiceForStuffingGroup(
-        gId,
-        params.transaction,
+    if (
+      stuffingGroupIds.length > 0 &&
+      this.invoiceStuffingGroupModel &&
+      typeof this.invoiceStuffingGroupModel.findAll === 'function' &&
+      typeof this.invoiceModel?.findAll === 'function'
+    ) {
+      const groupLinks = await this.invoiceStuffingGroupModel.findAll({
+        where: { stuffingGroupId: { [Op.in]: stuffingGroupIds } },
+        attributes: ['id', 'exportInvoiceId', 'stuffingGroupId'],
+        order: [['id', 'ASC']],
+        ...txOpt,
+      });
+      const grpInvIds = Array.from(
+        new Set(
+          (groupLinks || [])
+            .map((l: any) => Number(l?.exportInvoiceId))
+            .filter((id) => id > 0),
+        ),
       );
-      if (grpInv) collectInvoice(grpInv);
+      if (grpInvIds.length > 0) {
+        const grpInvs = await this.invoiceModel.findAll({
+          where: { id: { [Op.in]: grpInvIds } },
+          order: [['id', 'ASC']],
+          ...txOpt,
+        });
+        for (const inv of grpInvs || []) {
+          collectInvoice(inv);
+        }
+      }
+    } else {
+      for (const gId of stuffingGroupIds) {
+        const grpInv = await this.findExistingInvoiceForStuffingGroup(
+          gId,
+          params.transaction,
+        );
+        if (grpInv) collectInvoice(grpInv);
+      }
     }
 
     const seq = (this.invoiceModel as any)?.sequelize;
     if (seq && typeof seq.query === 'function') {
+      const sqlQueries: Array<Promise<any>> = [];
       if (shipmentIds.length > 0) {
-        const [groupRows]: any = await seq.query(
-          `SELECT ei.*
-           FROM export_invoice_stuffing_groups eisg
-           INNER JOIN export_invoices ei ON ei.id = eisg.export_invoice_id
-           WHERE jsonb_typeof(eisg.shipment_ids) = 'array'
-             AND EXISTS (
-               SELECT 1
-               FROM jsonb_array_elements_text(eisg.shipment_ids) AS elem(val)
-               WHERE elem.val ~ '^[0-9]+$' AND elem.val::int IN (:shipmentIds)
-             )
-           ORDER BY ei.id ASC`,
-          { replacements: { shipmentIds }, ...txOpt },
+        sqlQueries.push(
+          seq.query(
+            `SELECT ei.*
+             FROM export_invoice_stuffing_groups eisg
+             INNER JOIN export_invoices ei ON ei.id = eisg.export_invoice_id
+             WHERE UPPER(COALESCE(ei.status, '')) <> 'CANCELLED'
+               AND jsonb_typeof(eisg.shipment_ids) = 'array'
+               AND EXISTS (
+                 SELECT 1
+                 FROM jsonb_array_elements_text(eisg.shipment_ids) AS elem(val)
+                 WHERE elem.val ~ '^[0-9]+$' AND elem.val::int IN (:shipmentIds)
+               )
+             ORDER BY ei.id ASC`,
+            { replacements: { shipmentIds }, ...txOpt },
+          ),
+          seq.query(
+            `SELECT *
+             FROM export_invoices
+             WHERE UPPER(COALESCE(status, '')) <> 'CANCELLED'
+               AND shipment_id IN (:shipmentIds)
+             ORDER BY id ASC`,
+            { replacements: { shipmentIds }, ...txOpt },
+          ),
         );
-        for (const r of Array.isArray(groupRows) ? groupRows : []) {
-          collectInvoice({
-            ...r,
-            invoiceNumber: r.invoice_number ?? r.invoiceNumber,
-            shipmentId: r.shipment_id ?? r.shipmentId,
-          });
-        }
-
-        const [directRows]: any = await seq.query(
-          `SELECT *
-           FROM export_invoices
-           WHERE shipment_id IN (:shipmentIds)
-           ORDER BY id ASC`,
-          { replacements: { shipmentIds }, ...txOpt },
-        );
-        for (const r of Array.isArray(directRows) ? directRows : []) {
-          collectInvoice({
-            ...r,
-            invoiceNumber: r.invoice_number ?? r.invoiceNumber,
-            shipmentId: r.shipment_id ?? r.shipmentId,
-          });
-        }
       }
 
       if (stuffingIds.length > 0) {
-        const [stInvRows]: any = await seq.query(
-          `SELECT *
-           FROM export_invoices
-           WHERE jsonb_typeof(metadata->'stuffingIds') = 'array'
-             AND EXISTS (
-               SELECT 1
-               FROM jsonb_array_elements_text(metadata->'stuffingIds') AS elem(val)
-               WHERE elem.val ~ '^[0-9]+$' AND elem.val::int IN (:stuffingIds)
-             )
-           ORDER BY id ASC`,
-          { replacements: { stuffingIds }, ...txOpt },
+        sqlQueries.push(
+          seq.query(
+            `SELECT *
+             FROM export_invoices
+             WHERE UPPER(COALESCE(status, '')) <> 'CANCELLED'
+               AND jsonb_typeof(metadata->'stuffingIds') = 'array'
+               AND EXISTS (
+                 SELECT 1
+                 FROM jsonb_array_elements_text(metadata->'stuffingIds') AS elem(val)
+                 WHERE elem.val ~ '^[0-9]+$' AND elem.val::int IN (:stuffingIds)
+               )
+             ORDER BY id ASC`,
+            { replacements: { stuffingIds }, ...txOpt },
+          ),
         );
-        for (const r of Array.isArray(stInvRows) ? stInvRows : []) {
+      }
+
+      const sqlResults = await Promise.all(sqlQueries);
+      for (const [rows] of sqlResults) {
+        for (const r of Array.isArray(rows) ? rows : []) {
           collectInvoice({
             ...r,
             invoiceNumber: r.invoice_number ?? r.invoiceNumber,
@@ -810,7 +1098,10 @@ export class ExportInvoicesService {
       typeof this.invoiceModel?.findAll === 'function'
     ) {
       const directInvs = await this.invoiceModel.findAll({
-        where: { shipmentId: { [Op.in]: shipmentIds } },
+        where: {
+          shipmentId: { [Op.in]: shipmentIds },
+          status: { [Op.ne]: 'Cancelled' },
+        },
         ...txOpt,
       });
       for (const inv of directInvs || []) {
@@ -1017,6 +1308,7 @@ export class ExportInvoicesService {
             { model: Partner, as: 'seller' },
             { model: Company, as: 'company' },
             { model: PaymentTerm, as: 'paymentTerm' },
+            { model: Enquiry, as: 'enquiry', required: false },
             { model: ShipmentType, as: 'shipmentType' },
             {
               model: SalesContractItem,
@@ -1141,6 +1433,7 @@ export class ExportInvoicesService {
           { model: Partner, as: 'seller' },
           { model: Company, as: 'company' },
           { model: PaymentTerm, as: 'paymentTerm' },
+          { model: Enquiry, as: 'enquiry', required: false },
           { model: ShipmentType, as: 'shipmentType' },
           {
             model: SalesContractItem,
@@ -1164,6 +1457,7 @@ export class ExportInvoicesService {
       { model: ShipmentStuffing, as: 'stuffingExecution' },
       { model: BusinessTransaction, as: 'businessTransaction' },
       { model: Company, as: 'company' },
+      { model: FreightQuote, as: 'freightQuotes', required: false },
     ];
   }
 
@@ -1532,7 +1826,10 @@ export class ExportInvoicesService {
       if (!st) continue;
       if (Array.isArray(st.trucks)) {
         st.trucks.forEach((t: any) => {
-          if (t?.truckNo?.trim()) truckSet.add(t.truckNo.trim());
+          const unitId = String(
+            t?.wagonNo ?? t?.truckNo ?? t?.wagonNumber ?? t?.mobile ?? '',
+          ).trim();
+          if (unitId) truckSet.add(unitId);
         });
       }
       if (Array.isArray(st.containers)) {
@@ -1616,8 +1913,10 @@ export class ExportInvoicesService {
     // Unit Price, and commercial values are identical; split only when they differ.
     const currency = contract.currencyCode || 'USD';
     const transportModeNorm = normalizeTransportMode(
-      stuffingGroup?.transportCategory ||
+      stuffingTransport.mode ||
+        stuffingGroup?.transportCategory ||
         contract.originTransportMode ||
+        contract.destinationTransportMode ||
         contract.transportMode ||
         'sea',
     );
@@ -1655,10 +1954,10 @@ export class ExportInvoicesService {
         return `${qtyMt} MT IN BULK\nOF\n${productUpper}`;
       }
       if (transportModeNorm === 'ROAD') {
-        return `${unitCount} ${unitCount === 1 ? 'TRUCK' : 'TRUCKS'}\nOF\n${productUpper}`;
+        return `${unitCount} TRUCK CONTAIN OF\n${productUpper}`;
       }
       if (transportModeNorm === 'RAIL') {
-        return `${unitCount} ${unitCount === 1 ? 'WAGON' : 'WAGONS'}\nOF\n${productUpper}`;
+        return `${unitCount} TRUCK CONTAIN OF\n${productUpper}`;
       }
       if (transportModeNorm === 'AIR') {
         return `${unitCount} ${unitCount === 1 ? 'AIR SHIPMENT' : 'AIR SHIPMENTS'}\nOF\n${productUpper}`;
@@ -2007,10 +2306,16 @@ export class ExportInvoicesService {
         ? String(contract.contractDate).split('T')[0]
         : today,
       otherRef: '',
-      buyerOrderNo: contract.enquiryId
-        ? `ENQ-${contract.enquiryId.substring(0, 8)}`
-        : '',
+      buyerOrderNo: (contract.enquiry as any)?.enquiryNo
+        ? (contract.enquiry as any).enquiryNo
+        : contract.enquiryId
+          ? `ENQ-${contract.enquiryId}`
+          : '',
       buyerOrderDate: null,
+      enquiryId: contract.enquiryId || null,
+      logisticsId: primaryShipment.logisticsId || null,
+      selectedFreightId: primaryShipment.selectedFreightId || null,
+      freightQuoteId: primaryShipment.selectedFreightId || null,
       sellerDetails,
       consigneeDetails,
       notifyPartyDetails,
@@ -2057,6 +2362,12 @@ export class ExportInvoicesService {
         stuffingGroupReference: stuffingGroup?.groupReference || null,
         shipmentIds,
         shipmentReferences,
+        ...this.buildLineageMetadata({
+          contract,
+          shipments: orderedShipments,
+          stuffingRecords: Array.from(stuffingByShipmentId.values()),
+          stuffingGroup,
+        }),
       },
     };
   }
@@ -2103,7 +2414,8 @@ export class ExportInvoicesService {
       typeof this.contractModel?.findByPk === 'function'
     ) {
       const sc = await this.contractModel.findByPk(dto.salesContractId, {
-        include: [{ model: SalesContractItem, as: 'items' }],
+        attributes: ['id', 'contractNumber', 'exportCommercialCode', 'originCountry'],
+        include: [{ model: SalesContractItem, as: 'items', attributes: ['id', 'origin'] }],
       });
       if (sc) {
         if (!contractNumber) contractNumber = sc.contractNumber;
@@ -2376,6 +2688,9 @@ export class ExportInvoicesService {
 
       let resolvedSalesContractId = dto.salesContractId || null;
       let resolvedContractNumber = contractNumber;
+      let lineageShipments: any[] = [];
+      let lineageContract: any = null;
+      let lineageStuffings: any[] = [];
 
       if (isGroupedInvoice) {
         const shipmentIdsForValidation = Array.from(
@@ -2401,6 +2716,12 @@ export class ExportInvoicesService {
               throw new NotFoundException(`Shipment #${missingSid} not found`);
             }
             if (loadedShipments.length > 0) {
+              lineageShipments = loadedShipments;
+              lineageContract =
+                (loadedShipments[0] as any)?.salesContract || lineageContract;
+              lineageStuffings = loadedShipments
+                .map((s: any) => s?.stuffingExecution)
+                .filter(Boolean);
               for (const s of loadedShipments) {
                 if (
                   String((s as any).status || '')
@@ -2585,7 +2906,42 @@ export class ExportInvoicesService {
           );
         }
         resolvedSalesContractId = shipmentContractId || null;
+        if (lineageShipments.length === 0) {
+          lineageShipments = [primaryShipment];
+        }
+        if (lineageStuffings.length === 0 && typeof this.stuffingModel?.findOne === 'function') {
+          const st = await this.stuffingModel.findOne({
+            where: { shipmentId: effectivePrimaryShipmentId },
+            ...txFindOpts,
+          });
+          if (st) lineageStuffings = [st];
+        }
       }
+      if (!lineageContract && resolvedSalesContractId && typeof this.contractModel?.findByPk === 'function') {
+        lineageContract = await Promise.resolve(
+          this.contractModel.findByPk(resolvedSalesContractId, {
+            include: [{ model: Enquiry, as: 'enquiry', required: false }],
+            ...txFindOpts,
+          }),
+        ).catch(() => null);
+      }
+      const computedLineageMeta = this.buildLineageMetadata({
+        contract: lineageContract,
+        shipments: lineageShipments,
+        stuffingRecords: lineageStuffings,
+        stuffingGroup: dto.stuffingGroupId
+          ? { id: dto.stuffingGroupId }
+          : undefined,
+        existingMetadata: dto.metadata,
+      });
+      const resolvedBuyerOrderNo =
+        computedLineageMeta.enquiryNo &&
+        (!dto.buyerOrderNo || /^ENQ-[0-9a-f]{8}$/i.test(String(dto.buyerOrderNo).trim()))
+          ? computedLineageMeta.enquiryNo
+          : dto.buyerOrderNo ||
+            (computedLineageMeta.enquiryId
+              ? `ENQ-${computedLineageMeta.enquiryId}`
+              : null);
 
       // Allocate invoice number & sequence AFTER lock and duplicate/eligibility checks pass
       const resolvedInvoiceCode = this.resolveExportCommercialCode(
@@ -2655,7 +3011,7 @@ export class ExportInvoicesService {
           sellerOrderNo: dto.sellerOrderNo || resolvedContractNumber || null,
           sellerOrderDate: dto.sellerOrderDate || null,
           otherRef: dto.otherRef || null,
-          buyerOrderNo: dto.buyerOrderNo || null,
+          buyerOrderNo: resolvedBuyerOrderNo,
           buyerOrderDate: dto.buyerOrderDate || null,
           sellerDetails: dto.sellerDetails || null,
           consigneeDetails: dto.consigneeDetails || null,
@@ -2689,6 +3045,7 @@ export class ExportInvoicesService {
           signatoryDesignation: dto.signatoryDesignation || null,
           remarks: dto.remarks || null,
           metadata: {
+            ...computedLineageMeta,
             ...(dto.metadata || {}),
             ...(businessRef ? { businessReference: businessRef } : {}),
             ...(dto.placeOfReceiptByPreCarrier
@@ -2776,31 +3133,33 @@ export class ExportInvoicesService {
       const found = new Set<number>();
       if (seqForSearch && typeof seqForSearch.query === 'function') {
         try {
-          const [rowsA]: any = await seqForSearch.query(
-            `SELECT export_invoice_id AS id
-             FROM export_invoice_stuffing_groups
-             WHERE jsonb_typeof(shipment_ids) = 'array'
-               AND EXISTS (
-                 SELECT 1
-                 FROM jsonb_array_elements_text(shipment_ids) AS elem(val)
-                 WHERE elem.val ~ '^[0-9]+$' AND elem.val::int IN (:cleanIds)
-               )`,
-            { replacements: { cleanIds } },
-          );
+          const [[rowsA], [rowsB]]: any = await Promise.all([
+            seqForSearch.query(
+              `SELECT export_invoice_id AS id
+               FROM export_invoice_stuffing_groups
+               WHERE jsonb_typeof(shipment_ids) = 'array'
+                 AND EXISTS (
+                   SELECT 1
+                   FROM jsonb_array_elements_text(shipment_ids) AS elem(val)
+                   WHERE elem.val ~ '^[0-9]+$' AND elem.val::int IN (:cleanIds)
+                 )`,
+              { replacements: { cleanIds } },
+            ),
+            seqForSearch.query(
+              `SELECT id
+               FROM export_invoices
+               WHERE jsonb_typeof(metadata->'shipmentIds') = 'array'
+                 AND EXISTS (
+                   SELECT 1
+                   FROM jsonb_array_elements_text(metadata->'shipmentIds') AS elem(val)
+                   WHERE elem.val ~ '^[0-9]+$' AND elem.val::int IN (:cleanIds)
+                 )`,
+              { replacements: { cleanIds } },
+            ),
+          ]);
           for (const r of Array.isArray(rowsA) ? rowsA : []) {
             if (r?.id) found.add(Number(r.id));
           }
-          const [rowsB]: any = await seqForSearch.query(
-            `SELECT id
-             FROM export_invoices
-             WHERE jsonb_typeof(metadata->'shipmentIds') = 'array'
-               AND EXISTS (
-                 SELECT 1
-                 FROM jsonb_array_elements_text(metadata->'shipmentIds') AS elem(val)
-                 WHERE elem.val ~ '^[0-9]+$' AND elem.val::int IN (:cleanIds)
-               )`,
-            { replacements: { cleanIds } },
-          );
           for (const r of Array.isArray(rowsB) ? rowsB : []) {
             if (r?.id) found.add(Number(r.id));
           }
@@ -2850,14 +3209,16 @@ export class ExportInvoicesService {
         where.companyId,
       );
       if (txId && txId !== -1) {
-        const contracts = await this.contractModel.findAll({
-          where: { businessTransactionId: txId },
-          attributes: ['id'],
-        });
-        const shipments = await this.shipmentModel.findAll({
-          where: { businessTransactionId: txId },
-          attributes: ['id'],
-        });
+        const [contracts, shipments] = await Promise.all([
+          this.contractModel.findAll({
+            where: { businessTransactionId: txId },
+            attributes: ['id'],
+          }),
+          this.shipmentModel.findAll({
+            where: { businessTransactionId: txId },
+            attributes: ['id'],
+          }),
+        ]);
         const cIds = contracts.map((c) => c.id);
         const sIds = shipments.map((s) => s.id);
         const mappedInvIds = await findMappedInvoiceIdsByShipmentIds(sIds);
@@ -2889,14 +3250,16 @@ export class ExportInvoicesService {
           where.companyId,
         );
         if (txId && txId !== -1) {
-          const contracts = await this.contractModel.findAll({
-            where: { businessTransactionId: txId },
-            attributes: ['id'],
-          });
-          const shipments = await this.shipmentModel.findAll({
-            where: { businessTransactionId: txId },
-            attributes: ['id'],
-          });
+          const [contracts, shipments] = await Promise.all([
+            this.contractModel.findAll({
+              where: { businessTransactionId: txId },
+              attributes: ['id'],
+            }),
+            this.shipmentModel.findAll({
+              where: { businessTransactionId: txId },
+              attributes: ['id'],
+            }),
+          ]);
           const cIds = contracts.map((c) => c.id);
           const sIds = shipments.map((s) => s.id);
           const mappedInvIds = await findMappedInvoiceIdsByShipmentIds(sIds);
@@ -3038,9 +3401,36 @@ export class ExportInvoicesService {
           plain.metadata?.isMultiShipment,
       );
 
+      const resolvedEnquiryId =
+        plain.metadata?.enquiryId ||
+        plain.salesContract?.enquiryId ||
+        fallbackContract?.enquiryId ||
+        null;
+      const resolvedLogisticsId =
+        plain.metadata?.logisticsId ||
+        plain.shipment?.logisticsId ||
+        null;
+      const resolvedSelectedFreightId =
+        plain.metadata?.selectedFreightId ||
+        plain.shipment?.selectedFreightId ||
+        null;
+      const resolvedFreightQuoteId =
+        plain.metadata?.freightQuoteId ||
+        resolvedSelectedFreightId ||
+        null;
+      const resolvedWagonDetails = Array.isArray(plain.metadata?.wagonDetails)
+        ? plain.metadata.wagonDetails
+        : [];
+
       return {
         ...plain,
         businessReference: businessRef,
+        enquiryId: resolvedEnquiryId,
+        logisticsId: resolvedLogisticsId,
+        selectedFreightId: resolvedSelectedFreightId,
+        freightQuoteId: resolvedFreightQuoteId,
+        stuffingGroupId,
+        wagonDetails: resolvedWagonDetails,
         ...(isMultiShipment
           ? {
               isMultiShipment: true,
@@ -3344,6 +3734,53 @@ export class ExportInvoicesService {
       );
       (invoice as any).exportCommercialCode = resolvedCodeForFindOne;
     }
+
+    const resolvedEnquiryIdForOne =
+      plain.metadata?.enquiryId ||
+      plain.salesContract?.enquiryId ||
+      fallbackContract?.enquiryId ||
+      mappedShipments[0]?.salesContract?.enquiryId ||
+      null;
+    const resolvedLogisticsIdForOne =
+      plain.metadata?.logisticsId ||
+      plain.shipment?.logisticsId ||
+      mappedShipments[0]?.logisticsId ||
+      null;
+    const resolvedSelectedFreightIdForOne =
+      plain.metadata?.selectedFreightId ||
+      plain.shipment?.selectedFreightId ||
+      mappedShipments[0]?.selectedFreightId ||
+      null;
+    const resolvedFreightQuoteIdForOne =
+      plain.metadata?.freightQuoteId ||
+      resolvedSelectedFreightIdForOne ||
+      null;
+    const resolvedWagonDetailsForOne = Array.isArray(plain.metadata?.wagonDetails)
+      ? plain.metadata.wagonDetails
+      : this.extractWagonDetails(
+          [
+            plain.shipment?.stuffingExecution,
+            ...mappedShipments.map((s) => s?.stuffingExecution),
+          ].filter(Boolean),
+          mappedShipments.length > 0
+            ? mappedShipments
+            : plain.shipment
+              ? [plain.shipment]
+              : [],
+        );
+
+    (invoice as any).setDataValue('enquiryId', resolvedEnquiryIdForOne);
+    (invoice as any).enquiryId = resolvedEnquiryIdForOne;
+    (invoice as any).setDataValue('logisticsId', resolvedLogisticsIdForOne);
+    (invoice as any).logisticsId = resolvedLogisticsIdForOne;
+    (invoice as any).setDataValue('selectedFreightId', resolvedSelectedFreightIdForOne);
+    (invoice as any).selectedFreightId = resolvedSelectedFreightIdForOne;
+    (invoice as any).setDataValue('freightQuoteId', resolvedFreightQuoteIdForOne);
+    (invoice as any).freightQuoteId = resolvedFreightQuoteIdForOne;
+    (invoice as any).setDataValue('stuffingGroupId', grpId);
+    (invoice as any).stuffingGroupId = grpId;
+    (invoice as any).setDataValue('wagonDetails', resolvedWagonDetailsForOne);
+    (invoice as any).wagonDetails = resolvedWagonDetailsForOne;
 
     if (isMulti) {
       (invoice as any).setDataValue('isMultiShipment', true);

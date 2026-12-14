@@ -6,6 +6,7 @@ import {
   IsDateString,
   IsNumber,
   Min,
+  Max,
   ValidateNested,
   IsArray,
   IsBoolean,
@@ -229,6 +230,17 @@ export class CreateSalesContractDto {
   @IsOptional()
   @IsInt()
   paymentTermId?: number;
+
+  @IsOptional()
+  @IsBoolean()
+  generateProformaInvoice?: boolean;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  @Max(100)
+  advancePercentage?: number | null;
 
   @IsOptional()
   @IsString()

@@ -11,9 +11,12 @@ import { UpdatePartnerRoleDto } from './dto/update-partner-role.dto';
 import { QueryPartnerRoleDto } from './dto/query-partner-role.dto';
 import { DeletionValidatorService } from '../deletion-validator.service';
 import { AuditService } from '../../audit/services/audit.service';
+import { TtlCache } from '../../common/utils/ttl-cache';
 
 @Injectable()
 export class PartnerRoleService {
+  private readonly listCache = new TtlCache<any>(120_000, 100);
+
   constructor(
     @InjectModel(PartnerRole)
     private readonly partnerRoleModel: typeof PartnerRole,
@@ -38,7 +41,9 @@ export class PartnerRoleService {
     const payload: any = { ...dto, name: normalizedName, companyId };
     if (payload.description) payload.description = payload.description.trim();
 
-    return this.partnerRoleModel.create(payload);
+    const created = await this.partnerRoleModel.create(payload);
+    this.listCache.clear();
+    return created;
   }
 
   async findAll(
@@ -48,6 +53,14 @@ export class PartnerRoleService {
     },
   ) {
     const { search, isActive, page = 1, limit = 10, allowedIds } = query;
+    const allowedKey = allowedIds ? allowedIds.join(',') : 'all';
+    const cacheKey = !search
+      ? `list:${query.companyId ?? 'all'}:${isActive ?? 'all'}:${allowedKey}:${page}:${limit}`
+      : null;
+    if (cacheKey) {
+      const cached = this.listCache.get(cacheKey);
+      if (cached) return cached;
+    }
     const offset = (page - 1) * limit;
 
     const whereClause: any = {};
@@ -84,13 +97,17 @@ export class PartnerRoleService {
       order: [['name', 'ASC']],
     });
 
-    return {
+    const result = {
       data: rows,
       total: count,
       page: Number(page),
       limit: Number(limit),
       totalPages: Math.ceil(count / limit),
     };
+    if (cacheKey) {
+      this.listCache.set(cacheKey, result);
+    }
+    return result;
   }
 
   async findOne(id: number, companyId?: number): Promise<PartnerRole> {
@@ -145,6 +162,7 @@ export class PartnerRoleService {
     }
 
     await partnerRole.update(dto);
+    this.listCache.clear();
     return partnerRole.reload();
   }
 
@@ -152,6 +170,7 @@ export class PartnerRoleService {
     const partnerRole = await this.findOneAnyState(id, user?.companyId);
     const oldIsActive = partnerRole.isActive;
     await partnerRole.update({ isActive: true });
+    this.listCache.clear();
 
     await this.auditService.writeLog({
       clientId: user.clientId || null,
@@ -170,6 +189,7 @@ export class PartnerRoleService {
   async remove(id: number, reason?: string, user?: any): Promise<PartnerRole> {
     const partnerRole = await this.findOneActive(id, user?.companyId);
     await partnerRole.update({ isActive: false });
+    this.listCache.clear();
 
     if (user) {
       await this.auditService.writeLog({
@@ -204,6 +224,7 @@ export class PartnerRoleService {
     };
 
     await partnerRole.destroy();
+    this.listCache.clear();
 
     await this.auditService.writeLog({
       clientId: user.clientId || null,

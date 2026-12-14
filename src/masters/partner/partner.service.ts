@@ -5,7 +5,7 @@ import {
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/sequelize';
 import { Sequelize } from 'sequelize-typescript';
-import { Op } from 'sequelize';
+import { Op, QueryTypes } from 'sequelize';
 import { Partner } from './partner.model';
 import { PartnerContact } from './partner-contact.model';
 import { PartnerProduct } from './partner-product.model';
@@ -97,22 +97,36 @@ export class PartnerService {
     partnerRoleId?: number,
     productIds?: number[],
   ) {
-    if (partnerRoleId) {
-      const role = await this.partnerRoleModel.findOne({
-        where: { id: partnerRoleId, isActive: true },
-      });
-      if (!role)
-        throw new BadRequestException('Partner Role not found or inactive');
+    const uniqueProductIds =
+      productIds && productIds.length > 0 ? [...new Set(productIds)] : [];
+
+    const [role, products] = await Promise.all([
+      partnerRoleId
+        ? this.partnerRoleModel.findOne({
+            where: { id: partnerRoleId, isActive: true },
+            attributes: ['id'],
+            raw: true,
+          })
+        : Promise.resolve(true),
+      uniqueProductIds.length > 0
+        ? this.productModel.findAll({
+            where: { id: { [Op.in]: uniqueProductIds }, isActive: true },
+            attributes: ['id'],
+            raw: true,
+          })
+        : Promise.resolve([]),
+    ]);
+
+    if (partnerRoleId && !role) {
+      throw new BadRequestException('Partner Role not found or inactive');
     }
-    if (productIds && productIds.length > 0) {
-      const products = await this.productModel.findAll({
-        where: { id: { [Op.in]: productIds }, isActive: true },
-      });
-      if (products.length !== productIds.length) {
-        throw new BadRequestException(
-          'One or more Products not found or inactive',
-        );
-      }
+    if (
+      uniqueProductIds.length > 0 &&
+      products.length !== uniqueProductIds.length
+    ) {
+      throw new BadRequestException(
+        'One or more Products not found or inactive',
+      );
     }
   }
 
@@ -253,6 +267,13 @@ export class PartnerService {
     const filterKey = dnbRiskFactor ? dnbRiskFactor.toUpperCase() : null;
 
     const includes = INCLUDE_RELATIONS.map((inc) => {
+      if (
+        inc.model === PartnerContact ||
+        inc.model === PartnerFollowUp ||
+        (inc as any).as === 'dnbReports'
+      ) {
+        return { ...inc, separate: true };
+      }
       if ((inc as any).as === 'latestDnbReport') {
         if (filterKey && filterKey !== 'UNKNOWN') {
           let whereCond: any = {};
@@ -320,26 +341,40 @@ export class PartnerService {
 
     const { rows, count } = await this.partnerModel.findAndCountAll({
       where: whereClause,
-      attributes: {
-        include: [
-          [
-            Sequelize.literal(`(
-              SELECT COUNT(DISTINCT "q"."id")::int
-              FROM "quotations" AS "q"
-              WHERE "q"."buyer_id" = "Partner"."id"
-              AND "q"."deleted_at" IS NULL
-              AND "q"."status" != 'Draft'
-            )`),
-            'quotationCount',
-          ],
-        ],
-      },
       limit: finalLimit,
       offset,
       order: [['entityName', 'ASC']],
       include: includes,
       distinct: true,
     });
+
+    const partnerIds = rows.map((r) => r.id);
+    const quotationCountMap = new Map<number, number>();
+    if (partnerIds.length > 0) {
+      const counts = await this.sequelize.query<{
+        buyer_id: number;
+        cnt: number;
+      }>(
+        `
+        SELECT buyer_id, COUNT(*)::int AS cnt
+        FROM quotations
+        WHERE buyer_id IN (:partnerIds)
+          AND deleted_at IS NULL
+          AND status != 'Draft'
+        GROUP BY buyer_id
+        `,
+        {
+          replacements: { partnerIds },
+          type: QueryTypes.SELECT,
+        },
+      );
+      for (const row of counts) {
+        quotationCountMap.set(Number(row.buyer_id), Number(row.cnt || 0));
+      }
+    }
+    for (const row of rows) {
+      row.setDataValue('quotationCount' as any, quotationCountMap.get(row.id) ?? 0);
+    }
 
     return buildPaginatedResponse(rows, count, page || 1, finalLimit);
   }
@@ -668,10 +703,19 @@ export class PartnerService {
       deleteReason: reason || 'No reason provided',
     };
 
-    await this.partnerContactModel.destroy({ where: { partnerId: id } });
-    await this.partnerProductModel.destroy({ where: { partnerId: id } });
-
-    await partner.destroy();
+    await this.sequelize.transaction(async (transaction) => {
+      await Promise.all([
+        this.partnerContactModel.destroy({
+          where: { partnerId: id },
+          transaction,
+        }),
+        this.partnerProductModel.destroy({
+          where: { partnerId: id },
+          transaction,
+        }),
+      ]);
+      await partner.destroy({ transaction });
+    });
 
     if (user) {
       await this.auditService.writeLog({

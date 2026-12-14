@@ -237,13 +237,14 @@ export class CurrencyAccountsService {
       'Account Number',
     );
 
-    const domesticBank = await this.ensureDomesticBank(
-      dto.domesticBankId,
-      actor,
-    );
+    const [domesticBank, company] = await Promise.all([
+      this.ensureDomesticBank(dto.domesticBankId, actor),
+      dto.companyId !== undefined && dto.companyId !== null
+        ? this.companyModel.findByPk(dto.companyId, { attributes: ['id'] })
+        : Promise.resolve(undefined),
+    ]);
 
     if (dto.companyId !== undefined && dto.companyId !== null) {
-      const company = await this.companyModel.findByPk(dto.companyId);
       if (!company) {
         throw new NotFoundException(
           `Company with ID ${dto.companyId} not found`,
@@ -442,20 +443,26 @@ export class CurrencyAccountsService {
     let targetDomesticBankId = existing.domesticBankId;
     let targetCompanyId = existing.companyId;
 
-    if (
+    const needDomestic =
       dto.domesticBankId !== undefined &&
-      Number(dto.domesticBankId) !== Number(existing.domesticBankId)
-    ) {
-      const newDomesticBank = await this.ensureDomesticBank(
-        dto.domesticBankId,
-        actor,
-      );
+      Number(dto.domesticBankId) !== Number(existing.domesticBankId);
+    const needCompany = dto.companyId !== undefined && dto.companyId !== null;
+
+    const [newDomesticBank, company] = await Promise.all([
+      needDomestic
+        ? this.ensureDomesticBank(dto.domesticBankId!, actor)
+        : Promise.resolve(undefined),
+      needCompany
+        ? this.companyModel.findByPk(dto.companyId!, { attributes: ['id'] })
+        : Promise.resolve(undefined),
+    ]);
+
+    if (newDomesticBank) {
       targetDomesticBankId = newDomesticBank.id;
       targetCompanyId = newDomesticBank.companyId;
     }
 
-    if (dto.companyId !== undefined && dto.companyId !== null) {
-      const company = await this.companyModel.findByPk(dto.companyId);
+    if (needCompany) {
       if (!company) {
         throw new NotFoundException(
           `Company with ID ${dto.companyId} not found`,

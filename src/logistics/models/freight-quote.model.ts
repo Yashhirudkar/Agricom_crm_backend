@@ -349,6 +349,10 @@ export class FreightQuote extends BusinessReferenceEntity<FreightQuote> {
   }
 
   @AllowNull(true)
+  @Column({ field: 'route_path', type: DataType.JSONB })
+  declare routePath: string[] | null;
+
+  @AllowNull(true)
   @Column({ field: 'shipment_sequence', type: DataType.INTEGER })
   declare shipmentSequence: number;
 }

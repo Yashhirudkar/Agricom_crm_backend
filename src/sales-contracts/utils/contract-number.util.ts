@@ -193,16 +193,21 @@ export async function generateNextContractNumber(opts: {
   const { sellerCode, initialSequence, includeBuyerInitial } = config;
   const fySuffix = getFySuffix(financialYear);
 
-  // Lock all existing contracts for this seller + FY to prevent race conditions.
-  // FOR UPDATE ensures no parallel transaction can insert/modify these rows
-  // until this transaction commits, guaranteeing unique sequence generation.
+  // Serialize per-(sellerId, financialYear) sequence generation via transaction-scoped
+  // advisory lock instead of locking all historical sales_contracts rows with FOR UPDATE.
+  await sequelize.query(
+    `SELECT pg_advisory_xact_lock(hashtext(:lockKey))`,
+    {
+      replacements: { lockKey: `sc_num:${sellerId}:${financialYear}` },
+      transaction,
+    },
+  );
   const rows = await sequelize.query<{ contract_number: string }>(
     `SELECT contract_number
      FROM sales_contracts
      WHERE seller_id = :sellerId
        AND financial_year = :financialYear
-       AND contract_number IS NOT NULL
-     FOR UPDATE`,
+       AND contract_number IS NOT NULL`,
     {
       replacements: { sellerId, financialYear },
       type: QueryTypes.SELECT,

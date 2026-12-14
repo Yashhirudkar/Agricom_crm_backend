@@ -30,6 +30,11 @@ export class QueryShipmentDto {
   @IsOptional()
   @Transform(({ value }) => (value === '' ? undefined : Number(value)))
   @IsInt()
+  salesContractId?: number;
+
+  @IsOptional()
+  @Transform(({ value }) => (value === '' ? undefined : Number(value)))
+  @IsInt()
   sellerId?: number;
 
   @IsOptional()

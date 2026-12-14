@@ -55,34 +55,52 @@ export class PurchaseContractShipmentService {
       return this.getShipments(purchaseContractId);
     }
 
-    const ids = Array.isArray(shipmentIds) ? shipmentIds.map(Number) : [];
+    const ids = Array.isArray(shipmentIds)
+      ? Array.from(new Set(shipmentIds.map(Number).filter((id) => id > 0)))
+      : [];
 
-    // Delete links not in selected shipmentIds
-    await this.linkModel.destroy({
-      where: {
-        purchaseContractId,
-        shipmentId: { [Op.notIn]: ids.length > 0 ? ids : [-1] },
-      },
-    });
+    // Delete links not in selected shipmentIds and batch-insert missing links + update origin
+    const [, existingLinks] = await Promise.all([
+      this.linkModel.destroy({
+        where: {
+          purchaseContractId,
+          shipmentId: { [Op.notIn]: ids.length > 0 ? ids : [-1] },
+        },
+      }),
+      ids.length > 0
+        ? this.linkModel.findAll({
+            where: { purchaseContractId, shipmentId: { [Op.in]: ids } },
+            attributes: ['shipmentId'],
+          })
+        : Promise.resolve([]),
+    ]);
 
-    // Create links for selected shipmentIds & sync origin and freight
-    for (const sId of ids) {
-      await this.linkModel.findOrCreate({
-        where: { purchaseContractId, shipmentId: sId },
-        defaults: { purchaseContractId, shipmentId: sId } as any,
-      });
-      const updateData: any = {};
-      const loadingPoint = formatLogisticsLocation(
-        contract.placeOfLoading,
-        contract.loadingCountry,
-      );
-      if (loadingPoint) {
-        updateData.origin = loadingPoint;
-      }
-      if (Object.keys(updateData).length > 0) {
-        await this.shipmentModel.update(updateData, { where: { id: sId } });
-      }
-    }
+    const existingIds = new Set(
+      (existingLinks || []).map((l) => Number(l.shipmentId)),
+    );
+    const missingIds = ids.filter((sId) => !existingIds.has(sId));
+    const loadingPoint = formatLogisticsLocation(
+      contract.placeOfLoading,
+      contract.loadingCountry,
+    );
+
+    await Promise.all([
+      missingIds.length > 0
+        ? this.linkModel.bulkCreate(
+            missingIds.map((sId) => ({
+              purchaseContractId,
+              shipmentId: sId,
+            })) as any[],
+            { ignoreDuplicates: true },
+          )
+        : Promise.resolve(),
+      loadingPoint && ids.length > 0
+        ? this.shipmentModel.update(
+            { origin: loadingPoint },
+            { where: { id: { [Op.in]: ids } } },
+          )
+        : Promise.resolve(),
+    ]);
 
     await this.activityService.log(
       purchaseContractId,

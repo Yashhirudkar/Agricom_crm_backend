@@ -249,18 +249,23 @@ export class MessageService implements OnModuleDestroy {
         }
       }
 
-      for (const mentionedId of mentionedUserIds) {
-        const isUserInRoom = await this.memberModel.findOne({
-          where: { conversationId, userId: mentionedId },
+      const uniqueMentionedIds = Array.from(mentionedUserIds);
+      if (uniqueMentionedIds.length > 0) {
+        const membersInRoom = await this.memberModel.findAll({
+          where: {
+            conversationId,
+            userId: { [Op.in]: uniqueMentionedIds },
+          },
+          attributes: ['userId'],
+          raw: true,
           transaction: t,
         });
-
-        if (isUserInRoom) {
-          await this.mentionModel.create(
-            {
+        if (membersInRoom.length > 0) {
+          await this.mentionModel.bulkCreate(
+            membersInRoom.map((m: any) => ({
               messageId: message.id,
-              userId: mentionedId,
-            },
+              userId: m.userId,
+            })) as any[],
             { transaction: t },
           );
         }
@@ -929,30 +934,29 @@ export class MessageService implements OnModuleDestroy {
   ) {
     await this.policyService.canView(conversationId, user, companyId);
 
-    const userId = user.userId || user.id;
+    const userId = Number(user.userId || user.id);
 
     const where: any = {
       conversationId,
     };
 
-    const mutedStates = await this.readStateModel.findAll({
-      where: {
-        userId,
-        deletedAt: { [Op.ne]: null },
-      },
-      attributes: ['messageId'],
-    });
-
-    const mutedMessageIds = mutedStates.map((s) => s.messageId);
-    if (mutedMessageIds.length > 0) {
-      where.id = { [Op.notIn]: mutedMessageIds };
+    const andFilters: any[] = [];
+    if (this.messageModel.sequelize) {
+      andFilters.push(
+        this.messageModel.sequelize.literal(
+          `NOT EXISTS (SELECT 1 FROM "message_read_states" mrs WHERE mrs."messageId" = "Message"."id" AND mrs."userId" = ${userId} AND mrs."deletedAt" IS NOT NULL)`,
+        ),
+      );
     }
 
     if (cursor) {
       where.id = {
-        ...where.id,
         [Op.lt]: cursor,
       };
+    }
+
+    if (andFilters.length > 0) {
+      where[Op.and] = andFilters;
     }
 
     const messages = await this.messageModel.findAll({

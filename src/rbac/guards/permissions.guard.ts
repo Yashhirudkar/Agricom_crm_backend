@@ -15,6 +15,35 @@ import { ModuleResource } from '../../system/models/module-resource.model';
 import { Role } from '../models/role.model';
 import { UserCompany } from '../../users/models/user-company.model';
 import { Company } from '../../companies/models/company.model';
+import { TtlCache } from '../../common/utils/ttl-cache';
+
+const rolePermissionsCache = new TtlCache<string[]>(60_000, 1000);
+const clientAdminRolesCache = new TtlCache<number[]>(30_000, 2000);
+const companyOwnershipCache = new TtlCache<boolean>(60_000, 1000);
+
+export function invalidateRbacPermissionsCache(roleId?: number): void {
+  if (roleId !== undefined) {
+    rolePermissionsCache.delete(`role:${roleId}`);
+  } else {
+    rolePermissionsCache.clear();
+  }
+}
+
+export function invalidateUserRbacCache(userId?: number): void {
+  if (userId !== undefined) {
+    clientAdminRolesCache.delete(`user:${userId}`);
+  } else {
+    clientAdminRolesCache.clear();
+  }
+}
+
+export function invalidateCompanyRbacCache(companyId?: number): void {
+  if (companyId !== undefined) {
+    companyOwnershipCache.invalidatePrefix(`company:${companyId}:`);
+  } else {
+    companyOwnershipCache.clear();
+  }
+}
 
 export function standardizePermission(permKey: string): {
   name: string;
@@ -171,12 +200,15 @@ export class PermissionsGuard implements CanActivate {
       request.headers['x-company-id'],
     );
 
-    // 1. Super Admins bypass all permissions/company checks
-    if (user.type === 'super_admin') {
+    // 1. Super Admins (and trusted internal AI Super Admin service) bypass all permissions/company checks
+    if (
+      user.type === 'super_admin' ||
+      (user.isInternalAI === true && user.role === 'super_admin')
+    ) {
       if (requestedCompanyId) {
         request.activeCompanyId = requestedCompanyId;
       } else {
-        request.activeCompanyId = 1; // Fallback default for Super Admin
+        request.activeCompanyId = user.isInternalAI ? null : 1;
       }
       return true;
     }
@@ -187,15 +219,25 @@ export class PermissionsGuard implements CanActivate {
     // 2. Client Admins have global tenant access
     if (user.type === 'client_admin') {
       if (requestedCompanyId) {
-        const company = await this.companyModel.findOne({
-          where: {
-            id: requestedCompanyId,
-            clientId: user.clientId,
-            isActive: true,
-          },
-        });
+        const companyCacheKey = `company:${requestedCompanyId}:${user.clientId}`;
+        let isValidCompany = companyOwnershipCache.get(companyCacheKey);
+        if (isValidCompany === undefined) {
+          const company = await this.companyModel.findOne({
+            where: {
+              id: requestedCompanyId,
+              clientId: user.clientId,
+              isActive: true,
+            },
+            attributes: ['id'],
+            raw: true,
+          });
+          isValidCompany = Boolean(company);
+          if (isValidCompany) {
+            companyOwnershipCache.set(companyCacheKey, true);
+          }
+        }
 
-        if (!company) {
+        if (!isValidCompany) {
           throw new ForbiddenException(
             'Company does not belong to your client organization.',
           );
@@ -204,17 +246,25 @@ export class PermissionsGuard implements CanActivate {
         request.activeCompanyId = requestedCompanyId;
       }
 
-      const globalRoles = await this.userRoleModel.findAll({
-        where: { userId },
-        include: [
-          {
-            model: Role,
-            where: { isActive: true },
-            required: true,
-          },
-        ],
-      });
-      roleIds = globalRoles.map((gr) => gr.roleId);
+      const cachedRoleIds = clientAdminRolesCache.get(`user:${userId}`);
+      if (cachedRoleIds !== undefined) {
+        roleIds = cachedRoleIds;
+      } else {
+        const globalRoles = await this.userRoleModel.findAll({
+          where: { userId },
+          attributes: ['roleId'],
+          include: [
+            {
+              model: Role,
+              attributes: ['id'],
+              where: { isActive: true },
+              required: true,
+            },
+          ],
+        });
+        roleIds = globalRoles.map((gr) => gr.roleId);
+        clientAdminRolesCache.set(`user:${userId}`, roleIds);
+      }
     } else {
       // 3. Standard Users: Fetch role scoped to the active company workspace
       let companyId: number | null = requestedCompanyId;
@@ -235,6 +285,9 @@ export class PermissionsGuard implements CanActivate {
         // If no lastCompanyId is saved, fallback to their first active company membership
         const memberships = await this.userCompanyModel.findAll({
           where: { userId, status: 'Active' },
+          attributes: ['companyId'],
+          limit: 1,
+          raw: true,
         });
         if (memberships.length > 0) {
           companyId = memberships[0].companyId;
@@ -245,26 +298,43 @@ export class PermissionsGuard implements CanActivate {
         throw new ForbiddenException('No active company workspace selected.');
       }
 
-      // Check membership and active role in this company workspace
-      const membership = await this.userCompanyModel.findOne({
-        where: { userId, companyId, status: 'Active' },
-        include: [
-          {
-            model: Role,
-            where: { isActive: true },
-            required: true,
-          },
-        ],
-      });
+      // Reuse membership & active role already verified by JwtStrategy when available
+      const preverified = request._verifiedCompanyRole;
+      if (
+        preverified &&
+        preverified.userId === userId &&
+        preverified.companyId === companyId
+      ) {
+        if (!preverified.roleId || !preverified.roleIsActive) {
+          throw new ForbiddenException(
+            'You do not have active access to this company workspace.',
+          );
+        }
+        roleIds = [preverified.roleId];
+      } else {
+        // Check membership and active role in this company workspace
+        const membership = await this.userCompanyModel.findOne({
+          where: { userId, companyId, status: 'Active' },
+          attributes: ['roleId'],
+          include: [
+            {
+              model: Role,
+              attributes: ['id'],
+              where: { isActive: true },
+              required: true,
+            },
+          ],
+        });
 
-      if (!membership) {
-        throw new ForbiddenException(
-          'You do not have active access to this company workspace.',
-        );
-      }
+        if (!membership) {
+          throw new ForbiddenException(
+            'You do not have active access to this company workspace.',
+          );
+        }
 
-      if (membership.roleId) {
-        roleIds = [membership.roleId];
+        if (membership.roleId) {
+          roleIds = [membership.roleId];
+        }
       }
 
       request.activeCompanyId = companyId;
@@ -274,48 +344,80 @@ export class PermissionsGuard implements CanActivate {
       throw new ForbiddenException('You have no active roles assigned.');
     }
 
-    // Load all permissions attached to those roles
-    const rolePermissions = await this.roleActionPermissionModel.findAll({
-      where: { role_id: roleIds },
-      include: [
-        {
-          model: ResourceAction,
-          required: true,
-          include: [
-            {
-              model: ModuleResource,
-              required: true,
-            },
-          ],
-        },
-      ],
-    });
-
-    // Build a Set of standardized "resource:action" strings the user holds
-    // Normalize to lowercase — DB stores action names in UPPERCASE (READ, CREATE, etc.)
-    // but @RequirePermission decorators pass lowercase (users:read, roles:create, etc.)
+    // Load all permissions attached to those roles (with per-role TTL cache)
     const grantedSet = new Set<string>();
-    rolePermissions.forEach((rp) => {
-      const resourceName = rp.resourceAction?.resource?.name;
-      const actionName = rp.resourceAction?.name?.toLowerCase();
-      if (!resourceName || !actionName) return;
+    const uncachedRoleIds: number[] = [];
 
-      const rawPerm = `${resourceName}:${actionName}`;
-      const std = standardizePermission(rawPerm).name;
-      grantedSet.add(std);
-      grantedSet.add(rawPerm);
-
-      // Freight allocation and logistics are aliases for the same workflow.
-      if (resourceName === 'freight_allocation') {
-        grantedSet.add(`logistics:${actionName}`);
-        grantedSet.add(standardizePermission(`logistics:${actionName}`).name);
-      } else if (resourceName === 'logistics') {
-        grantedSet.add(`freight_allocation:${actionName}`);
-        grantedSet.add(
-          standardizePermission(`freight_allocation:${actionName}`).name,
-        );
+    for (const rid of roleIds) {
+      const cached = rolePermissionsCache.get(`role:${rid}`);
+      if (cached !== undefined) {
+        for (const perm of cached) {
+          grantedSet.add(perm);
+        }
+      } else {
+        uncachedRoleIds.push(rid);
       }
-    });
+    }
+
+    if (uncachedRoleIds.length > 0) {
+      const rolePermissions = await this.roleActionPermissionModel.findAll({
+        where: { role_id: uncachedRoleIds },
+        attributes: ['role_id'],
+        include: [
+          {
+            model: ResourceAction,
+            attributes: ['name'],
+            required: true,
+            include: [
+              {
+                model: ModuleResource,
+                attributes: ['name'],
+                required: true,
+              },
+            ],
+          },
+        ],
+      });
+
+      const permsByRole = new Map<number, string[]>();
+      for (const rid of uncachedRoleIds) {
+        permsByRole.set(rid, []);
+      }
+
+      rolePermissions.forEach((rp) => {
+        const resourceName = rp.resourceAction?.resource?.name;
+        const actionName = rp.resourceAction?.name?.toLowerCase();
+        if (!resourceName || !actionName) return;
+
+        const permsForThisRow: string[] = [];
+        const rawPerm = `${resourceName}:${actionName}`;
+        const std = standardizePermission(rawPerm).name;
+        permsForThisRow.push(std, rawPerm);
+
+        // Freight allocation and logistics are aliases for the same workflow.
+        if (resourceName === 'freight_allocation') {
+          permsForThisRow.push(
+            `logistics:${actionName}`,
+            standardizePermission(`logistics:${actionName}`).name,
+          );
+        } else if (resourceName === 'logistics') {
+          permsForThisRow.push(
+            `freight_allocation:${actionName}`,
+            standardizePermission(`freight_allocation:${actionName}`).name,
+          );
+        }
+
+        const roleList = permsByRole.get(rp.role_id);
+        for (const p of permsForThisRow) {
+          grantedSet.add(p);
+          if (roleList) roleList.push(p);
+        }
+      });
+
+      for (const [rid, perms] of permsByRole.entries()) {
+        rolePermissionsCache.set(`role:${rid}`, perms);
+      }
+    }
     request.userPermissions = grantedSet;
 
     // Check every required permission (AND logic)

@@ -152,13 +152,23 @@ export class ScheduledMessageService
       return 0;
     }
 
+    const convIds = Array.from(
+      new Set(dueMessages.map((m) => Number(m.conversationId)).filter(Boolean)),
+    );
+    const conversations =
+      convIds.length > 0
+        ? await this.conversationRepository.findAll({
+            where: { id: { [Op.in]: convIds } },
+            attributes: ['id', 'companyId', 'clientId'],
+          })
+        : [];
+    const convMap = new Map(conversations.map((c) => [c.id, c]));
+
     let dispatchedCount = 0;
 
     for (const msg of dueMessages) {
       try {
-        const conversation = await this.conversationRepository.findByPk(
-          msg.conversationId,
-        );
+        const conversation = convMap.get(msg.conversationId) || null;
         if (!conversation) {
           msg.isSent = true;
           await msg.save();

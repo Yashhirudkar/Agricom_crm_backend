@@ -17,6 +17,7 @@ import { Client } from '../../clients/models/client.model';
 import { Op } from 'sequelize';
 import * as bcrypt from 'bcryptjs';
 import { AuditService } from '../../audit/services/audit.service';
+import { invalidateUserRbacCache } from '../../rbac/guards/permissions.guard';
 
 @Injectable()
 export class UsersService {
@@ -61,6 +62,35 @@ export class UsersService {
 
   async findById(id: number): Promise<User | null> {
     return this.userModel.findByPk(id);
+  }
+
+  async findByIdWithWorkspaces(id: number): Promise<User | null> {
+    return this.userModel.findByPk(id, {
+      include: [
+        {
+          model: Client,
+          attributes: ['id', 'name'],
+        },
+        {
+          model: Role,
+          through: { attributes: [] },
+          attributes: ['id', 'name', 'description'],
+        },
+        {
+          model: UserCompany,
+          include: [
+            {
+              model: Company,
+              attributes: ['id', 'name', 'clientId', 'logoUrl', 'country'],
+            },
+            {
+              model: Role,
+              attributes: ['id', 'name'],
+            },
+          ],
+        },
+      ],
+    });
   }
 
   async findByIdWithRoles(id: number): Promise<User | null> {
@@ -201,10 +231,37 @@ export class UsersService {
     });
     if (existing) throw new ConflictException('Email is already registered');
 
-    // Verify companies and roles belong to clientId
+    // Verify companies and roles belong to clientId (batched)
     if (data.companies && data.companies.length > 0) {
+      const companyIds = [...new Set(data.companies.map((c) => c.companyId))];
+      const roleIds = [
+        ...new Set(
+          data.companies
+            .map((c) => c.roleId)
+            .filter((rid): rid is number => Boolean(rid)),
+        ),
+      ];
+
+      const [companies, roles] = await Promise.all([
+        this.companyModel.findAll({
+          where: { id: { [Op.in]: companyIds } },
+          attributes: ['id', 'clientId'],
+          raw: true,
+        }),
+        roleIds.length > 0
+          ? this.roleModel.findAll({
+              where: { id: { [Op.in]: roleIds } },
+              attributes: ['id', 'clientId'],
+              raw: true,
+            })
+          : Promise.resolve([]),
+      ]);
+
+      const companyMap = new Map(companies.map((c) => [c.id, c]));
+      const roleMap = new Map(roles.map((r) => [r.id, r]));
+
       for (const item of data.companies) {
-        const company = await this.companyModel.findByPk(item.companyId);
+        const company = companyMap.get(item.companyId);
         if (!company) throw new NotFoundException('Company not found');
         if (
           data.clientId !== null &&
@@ -216,7 +273,7 @@ export class UsersService {
         }
 
         if (item.roleId) {
-          const role = await this.roleModel.findByPk(item.roleId);
+          const role = roleMap.get(item.roleId);
           if (!role) throw new NotFoundException('Role not found');
           if (
             role.clientId !== null &&
@@ -248,19 +305,17 @@ export class UsersService {
         { transaction: t },
       );
 
-      // If companies are specified, add user to those companies
+      // If companies are specified, bulk-insert user-company memberships
       if (data.companies && data.companies.length > 0) {
-        for (const item of data.companies) {
-          await this.userCompanyModel.create(
-            {
-              userId: user.id,
-              companyId: item.companyId,
-              roleId: item.roleId || null,
-              status: 'Active',
-            },
-            { transaction: t },
-          );
-        }
+        await this.userCompanyModel.bulkCreate(
+          data.companies.map((item) => ({
+            userId: user.id,
+            companyId: item.companyId,
+            roleId: item.roleId || null,
+            status: 'Active',
+          })),
+          { transaction: t },
+        );
       }
 
       if (!transaction) await t.commit();
@@ -268,7 +323,7 @@ export class UsersService {
       let finalUser = user;
       try {
         const withRoles = await this.userModel.findByPk(user.id, {
-          transaction: t,
+          transaction,
           include: [
             {
               model: Role,
@@ -320,12 +375,16 @@ export class UsersService {
     const user = await this.userModel.findByPk(id);
     if (!user) throw new NotFoundException(`User #${id} not found`);
 
-    const oldRecord = (await this.findByIdWithRoles(id))?.toJSON();
+    const oldRecord = actor
+      ? (await this.findByIdWithWorkspaces(id))?.toJSON()
+      : undefined;
 
     if (data.email) {
       const normalizedEmail = data.email.toLowerCase().trim();
       const conflict = await this.userModel.findOne({
         where: { email: normalizedEmail },
+        attributes: ['id'],
+        raw: true,
       });
       if (conflict && conflict.id !== id)
         throw new ConflictException('Email already in use');
@@ -337,43 +396,57 @@ export class UsersService {
       user.password = await bcrypt.hash(data.password, salt);
     }
 
+    let verifiedLastCompanyId: number | null | undefined = undefined;
     if (data.name !== undefined) user.name = data.name;
     if (data.isActive !== undefined) user.isActive = data.isActive;
     if (data.status !== undefined) user.status = data.status;
     if (data.lastCompanyId !== undefined) {
       if (data.lastCompanyId !== null) {
-        const company = await this.companyModel.findByPk(data.lastCompanyId);
+        const company = await this.companyModel.findByPk(data.lastCompanyId, {
+          attributes: ['id'],
+          raw: true,
+        });
         if (!company) throw new NotFoundException('Company not found');
+        verifiedLastCompanyId = data.lastCompanyId;
+      } else {
+        verifiedLastCompanyId = null;
       }
       user.lastCompanyId = data.lastCompanyId;
     }
     if (data.lastLogin !== undefined) user.lastLogin = data.lastLogin;
 
     await user.save({ transaction });
-    const updatedUser = await this.findByIdWithRoles(id);
+    invalidateUserRbacCache(id);
 
-    if (actor) {
-      let validCompanyId = null;
-      if (user.lastCompanyId) {
-        const companyExists = await this.companyModel.findByPk(
-          user.lastCompanyId,
-        );
-        if (companyExists) validCompanyId = user.lastCompanyId;
-      }
-
-      await this.auditService.writeDiffLog({
-        clientId: user.clientId,
-        companyId: validCompanyId,
-        userId: actor.userId,
-        entityType: 'User',
-        entityId: id,
-        action: 'UPDATE',
-        oldRecord,
-        newRecord: updatedUser,
-        ipAddress: actor.ipAddress,
-        userAgent: actor.userAgent,
-      });
+    if (!actor) {
+      return user;
     }
+
+    const updatedUser = await this.findByIdWithWorkspaces(id);
+
+    let validCompanyId: number | null = null;
+    if (verifiedLastCompanyId !== undefined) {
+      validCompanyId = verifiedLastCompanyId;
+    } else if (user.lastCompanyId) {
+      const companyExists = await this.companyModel.findByPk(
+        user.lastCompanyId,
+        { attributes: ['id'], raw: true },
+      );
+      if (companyExists) validCompanyId = user.lastCompanyId;
+    }
+
+    await this.auditService.writeDiffLog({
+      clientId: user.clientId,
+      companyId: validCompanyId,
+      userId: actor.userId,
+      entityType: 'User',
+      entityId: id,
+      action: 'UPDATE',
+      oldRecord,
+      newRecord: updatedUser,
+      ipAddress: actor.ipAddress,
+      userAgent: actor.userAgent,
+    });
 
     return updatedUser;
   }
@@ -410,40 +483,24 @@ export class UsersService {
     try {
       if (this.userModel.sequelize) {
         const models = this.userModel.sequelize.models;
-        if (models.UserPreference)
-          await models.UserPreference.destroy({
-            where: { userId: id },
-            transaction: t,
-          });
-        if (models.UserPasswordHistory)
-          await models.UserPasswordHistory.destroy({
-            where: { userId: id },
-            transaction: t,
-          });
-        if (models.ProfileActivityLog)
-          await models.ProfileActivityLog.destroy({
-            where: { userId: id },
-            transaction: t,
-          });
-        if (models.UserSession)
-          await models.UserSession.destroy({
-            where: { userId: id },
-            transaction: t,
-          });
-        if (models.UserRole)
-          await models.UserRole.destroy({
-            where: { userId: id },
-            transaction: t,
-          });
-        if (models.UserCompany)
-          await models.UserCompany.destroy({
-            where: { userId: id },
-            transaction: t,
-          });
+        const destroyModels = [
+          models.UserPreference,
+          models.UserPasswordHistory,
+          models.ProfileActivityLog,
+          models.UserSession,
+          models.UserRole,
+          models.UserCompany,
+        ].filter(Boolean);
+        await Promise.all(
+          destroyModels.map((m) =>
+            m.destroy({ where: { userId: id }, transaction: t }),
+          ),
+        );
       }
 
       await user.destroy({ transaction: t });
       await t.commit();
+      invalidateUserRbacCache(id);
     } catch (err) {
       await t.rollback();
       throw err;
@@ -522,6 +579,8 @@ export class UsersService {
         );
       }
 
+      await t.commit();
+      invalidateUserRbacCache(userId);
       if (actor) {
         await this.auditService.writeLog({
           clientId: company.clientId,
@@ -540,8 +599,6 @@ export class UsersService {
           userAgent: actor.userAgent,
         });
       }
-
-      await t.commit();
       return mapping;
     } catch (err) {
       await t.rollback();
@@ -613,7 +670,10 @@ export class UsersService {
         { transaction: t },
       );
 
-      // Write structured audit log
+      await t.commit();
+      invalidateUserRbacCache(userId);
+
+      // Write structured audit log post-commit
       await this.auditService.writeLog({
         clientId: company.clientId,
         companyId: company.id,
@@ -636,8 +696,6 @@ export class UsersService {
         ipAddress: actor.ipAddress,
         userAgent: actor.userAgent,
       });
-
-      await t.commit();
       return mapping;
     } catch (err) {
       await t.rollback();
@@ -673,6 +731,9 @@ export class UsersService {
           await user.save({ transaction: t });
         }
 
+        await t.commit();
+        invalidateUserRbacCache(userId);
+
         if (actor) {
           await this.auditService.writeLog({
             clientId: user.clientId,
@@ -693,8 +754,6 @@ export class UsersService {
             userAgent: actor.userAgent,
           });
         }
-
-        await t.commit();
       } catch (err) {
         await t.rollback();
         throw err;
@@ -732,6 +791,7 @@ export class UsersService {
 
     mapping.roleId = roleId;
     await mapping.save({ transaction });
+    invalidateUserRbacCache(userId);
     return mapping;
   }
 

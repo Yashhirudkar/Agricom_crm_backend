@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { APP_INTERCEPTOR } from '@nestjs/core';
 import { JwtModule } from '@nestjs/jwt';
 import { PassportModule } from '@nestjs/passport';
 import { ConfigModule, ConfigService } from '@nestjs/config';
@@ -15,6 +16,8 @@ import { JwtStrategy } from '../strategies/jwt.strategy';
 import { UserSession } from '../../users/models/user-session.model';
 import { UserCompany } from '../../users/models/user-company.model';
 import { SessionCleanupService } from '../services/session-cleanup.service';
+import { InternalAiGuard } from '../guards/internal-ai.guard';
+import { AiAuditInterceptor } from '../interceptors/ai-audit.interceptor';
 
 @Module({
   imports: [
@@ -39,7 +42,16 @@ import { SessionCleanupService } from '../services/session-cleanup.service';
     }),
   ],
   controllers: [AuthController],
-  providers: [AuthService, JwtStrategy, SessionCleanupService],
-  exports: [AuthService],
+  providers: [
+    AuthService,
+    JwtStrategy,
+    SessionCleanupService,
+    InternalAiGuard,
+    {
+      provide: APP_INTERCEPTOR,
+      useClass: AiAuditInterceptor,
+    },
+  ],
+  exports: [AuthService, InternalAiGuard],
 })
 export class AuthModule {}

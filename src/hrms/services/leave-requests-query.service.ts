@@ -91,10 +91,11 @@ export class LeaveRequestsQueryService {
   ) {}
 
   async getLeaveRequests(
-    companyId: number,
+    companyId: number | null,
     query: GetLeaveRequestsFilterDto,
   ): Promise<{ data: any[]; meta: any }> {
-    const where: any = { companyId };
+    const where: any = {};
+    if (companyId) where.companyId = companyId;
     if (query.employeeId) where.employeeId = query.employeeId;
     if (query.status) {
       if (query.status === 'CANCELLED') {
@@ -140,16 +141,17 @@ export class LeaveRequestsQueryService {
     // Filter by search query (employee firstName, lastName, employeeCode, email)
     if (query.search) {
       const searchPattern = `%${query.search}%`;
+      const empSearchWhere: any = {
+        [Op.or]: [
+          { firstName: { [Op.iLike]: searchPattern } },
+          { lastName: { [Op.iLike]: searchPattern } },
+          { employeeCode: { [Op.iLike]: searchPattern } },
+          { email: { [Op.iLike]: searchPattern } },
+        ],
+      };
+      if (companyId) empSearchWhere.companyId = companyId;
       const matchingEmployees = await Employee.findAll({
-        where: {
-          companyId,
-          [Op.or]: [
-            { firstName: { [Op.iLike]: searchPattern } },
-            { lastName: { [Op.iLike]: searchPattern } },
-            { employeeCode: { [Op.iLike]: searchPattern } },
-            { email: { [Op.iLike]: searchPattern } },
-          ],
-        },
+        where: empSearchWhere,
         attributes: ['id'],
       });
       const searchEmpIds = matchingEmployees.map((e) => e.id);
@@ -344,7 +346,7 @@ export class LeaveRequestsQueryService {
             },
           ],
         },
-        { model: LeaveApprovalLog, as: 'logs' },
+        { model: LeaveApprovalLog, as: 'logs', separate: true, order: [['createdAt', 'DESC']] },
         {
           model: User,
           as: 'cancelledByUser',
@@ -372,9 +374,6 @@ export class LeaveRequestsQueryService {
           ],
         },
       ],
-      order: [
-        [{ model: LeaveApprovalLog, as: 'logs' } as any, 'createdAt', 'DESC'],
-      ],
     });
 
     if (!request) throw new NotFoundException('Leave request not found');
@@ -393,19 +392,40 @@ export class LeaveRequestsQueryService {
       0,
     );
 
-    const pendingApprovals = await this.leaveApprovalStepModel.count({
-      where: {
-        approverId: employeeId,
-        status: ApprovalStepStatus.PENDING,
-      },
-    });
-
-    const rawBalances = await this.employeeLeaveBalanceModel.findAll({
-      where: { employeeId, year: today.getFullYear() },
-      include: [
-        { model: LeaveType, attributes: ['id', 'name', 'code', 'daysPerYear'] },
-      ],
-    });
+    const [pendingApprovals, rawBalances, approvedThisMonth, rejectedCount] =
+      await Promise.all([
+        this.leaveApprovalStepModel.count({
+          where: {
+            approverId: employeeId,
+            status: ApprovalStepStatus.PENDING,
+          },
+        }),
+        this.employeeLeaveBalanceModel.findAll({
+          where: { employeeId, year: today.getFullYear() },
+          include: [
+            {
+              model: LeaveType,
+              attributes: ['id', 'name', 'code', 'daysPerYear'],
+            },
+          ],
+        }),
+        this.leaveRequestModel.count({
+          where: {
+            employeeId,
+            companyId,
+            status: LeaveRequestStatus.APPROVED,
+            fromDate: { [Op.between]: [firstDayOfMonth, lastDayOfMonth] },
+          },
+        }),
+        this.leaveRequestModel.count({
+          where: {
+            employeeId,
+            companyId,
+            status: LeaveRequestStatus.REJECTED,
+            createdAt: { [Op.gte]: new Date(today.getFullYear(), 0, 1) },
+          },
+        }),
+      ]);
 
     const balances = rawBalances.map((bal) => {
       const json = bal.get({ plain: true });
@@ -423,24 +443,6 @@ export class LeaveRequestsQueryService {
         totalAllocated: allocated,
         remainingDays: remaining,
       };
-    });
-
-    const approvedThisMonth = await this.leaveRequestModel.count({
-      where: {
-        employeeId,
-        companyId,
-        status: LeaveRequestStatus.APPROVED,
-        fromDate: { [Op.between]: [firstDayOfMonth, lastDayOfMonth] },
-      },
-    });
-
-    const rejectedCount = await this.leaveRequestModel.count({
-      where: {
-        employeeId,
-        companyId,
-        status: LeaveRequestStatus.REJECTED,
-        createdAt: { [Op.gte]: new Date(today.getFullYear(), 0, 1) },
-      },
     });
 
     return {
@@ -715,7 +717,7 @@ export class LeaveRequestsQueryService {
    * Default page size:   30
    */
   async getLeaveRequestsPaginated(
-    companyId: number,
+    companyId: number | null,
     tab: 'PENDING' | 'HISTORY',
     cursor?: string,
     rawLimit?: number,
@@ -728,7 +730,8 @@ export class LeaveRequestsQueryService {
     const fetchLimit = limit + 1; // fetch one extra to detect hasMore
 
     // Build WHERE clause
-    const where: any = { companyId };
+    const where: any = {};
+    if (companyId) where.companyId = companyId;
 
     if (tab === 'PENDING') {
       where.status = LeaveRequestStatus.PENDING;
@@ -977,7 +980,7 @@ export class LeaveRequestsQueryService {
    * Does NOT run on every scroll request — called once and cached by the
    * frontend (React Query staleTime).
    */
-  async getManagerSummaryStats(companyId: number): Promise<{
+  async getManagerSummaryStats(companyId: number | null): Promise<{
     onLeaveToday: number;
     totalRequests: number;
     approved: number;
@@ -986,24 +989,32 @@ export class LeaveRequestsQueryService {
     totalLeaveDays: number;
   }> {
     const todayStr = new Date().toISOString().split('T')[0];
+    const companyWhere = companyId ? { companyId } : {};
 
     // All counts run as separate indexed COUNT queries — never COUNT(*)
     // on a full-table scan.
 
-    const [totalRequests, approved, pending, rejected] = await Promise.all([
-      this.leaveRequestModel.count({ where: { companyId } }),
+    const [
+      totalRequests,
+      approved,
+      pending,
+      rejected,
+      onLeaveToday,
+      [leaveDaysResult],
+    ] = await Promise.all([
+      this.leaveRequestModel.count({ where: { ...companyWhere } }),
 
       this.leaveRequestModel.count({
-        where: { companyId, status: LeaveRequestStatus.APPROVED },
+        where: { ...companyWhere, status: LeaveRequestStatus.APPROVED },
       }),
 
       this.leaveRequestModel.count({
-        where: { companyId, status: LeaveRequestStatus.PENDING },
+        where: { ...companyWhere, status: LeaveRequestStatus.PENDING },
       }),
 
       this.leaveRequestModel.count({
         where: {
-          companyId,
+          ...companyWhere,
           status: {
             [Op.in]: [
               LeaveRequestStatus.REJECTED,
@@ -1013,33 +1024,29 @@ export class LeaveRequestsQueryService {
           },
         },
       }),
+
+      this.leaveRequestModel.count({
+        where: {
+          ...companyWhere,
+          status: LeaveRequestStatus.APPROVED,
+          fromDate: { [Op.lte]: todayStr },
+          toDate: { [Op.gte]: todayStr },
+        },
+        distinct: true,
+        col: 'employeeId',
+      }),
+
+      this.leaveRequestModel.sequelize.query<{ total: string }>(
+        `SELECT COALESCE(SUM("totalDays"), 0)::text AS total
+         FROM leave_requests
+         WHERE status = 'APPROVED'
+         ${companyId ? 'AND "companyId" = :companyId' : ''}`,
+        {
+          replacements: companyId ? { companyId } : {},
+          type: 'SELECT' as any,
+        },
+      ),
     ]);
-
-    // On-leave today: employees with APPROVED leave that spans today
-    const todayOnLeave = await this.leaveRequestModel.findAll({
-      where: {
-        companyId,
-        status: LeaveRequestStatus.APPROVED,
-        fromDate: { [Op.lte]: todayStr },
-        toDate: { [Op.gte]: todayStr },
-      },
-      attributes: ['employeeId'],
-    });
-    const onLeaveToday = new Set(todayOnLeave.map((r) => r.employeeId)).size;
-
-    // Total approved leave days — SUM on indexed column
-    const [leaveDaysResult] = await this.leaveRequestModel.sequelize.query<{
-      total: string;
-    }>(
-      `SELECT COALESCE(SUM("totalDays"), 0)::text AS total
-       FROM leave_requests
-       WHERE "companyId" = :companyId
-         AND status = 'APPROVED'`,
-      {
-        replacements: { companyId },
-        type: 'SELECT' as any,
-      },
-    );
 
     const totalLeaveDays = parseFloat((leaveDaysResult as any)?.total ?? '0');
 

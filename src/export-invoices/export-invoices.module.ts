@@ -8,6 +8,7 @@ import { ExportInvoicesService } from './services/export-invoices.service';
 import { BankDetailsProviderService } from './services/bank-details-provider.service';
 import { InvoiceNumberService } from './services/invoice-number.service';
 import { SignatureProviderService } from './services/signature-provider.service';
+import { InvoiceLockService } from './services/invoice-lock.service';
 
 import { SalesContractShipment } from '../sales-contracts/models/sales-contract-shipment.model';
 import { SalesContract } from '../sales-contracts/models/sales-contract.model';
@@ -19,6 +20,7 @@ import { PurchaseContractShipment } from '../purchase-contracts/models/purchase-
 import { BusinessTransaction } from '../system/models/business-transaction.model';
 import { RbacModule } from '../rbac/modules/rbac.module';
 import { BanksModule } from '../banks/banks.module';
+import { AuditModule } from '../audit/modules/audit.module';
 
 @Module({
   imports: [
@@ -37,6 +39,7 @@ import { BanksModule } from '../banks/banks.module';
     ]),
     RbacModule,
     BanksModule,
+    AuditModule,
   ],
   controllers: [ExportInvoicesController],
   providers: [
@@ -44,12 +47,14 @@ import { BanksModule } from '../banks/banks.module';
     BankDetailsProviderService,
     InvoiceNumberService,
     SignatureProviderService,
+    InvoiceLockService,
   ],
   exports: [
     ExportInvoicesService,
     BankDetailsProviderService,
     InvoiceNumberService,
     SignatureProviderService,
+    InvoiceLockService,
   ],
 })
 export class ExportInvoicesModule {}
