@@ -6,6 +6,7 @@ import {
   distributeEqualQuantities,
   distributeShipmentQuantities,
   formatQuantityMt,
+  formatQuantityThreeDecimals,
   fromMilliUnits,
   getAllowedPurchaseQuantities,
   isDivisible,
@@ -27,6 +28,11 @@ describe('shipment-distribution.util (3-decimal consistent precision)', () => {
     expect(roundDownToThreeDecimals(76 / 3)).toBe(25.333);
     expect(formatQuantityMt(25.333)).toBe('25.333');
     expect(formatQuantityMt(76)).toBe('76.00');
+    expect(formatQuantityThreeDecimals(22.67)).toBe('22.670');
+    expect(formatQuantityThreeDecimals(22.6)).toBe('22.600');
+    expect(formatQuantityThreeDecimals(22)).toBe('22.000');
+    expect(formatQuantityThreeDecimals(22.667)).toBe('22.667');
+    expect(formatQuantityThreeDecimals(5.1)).toBe('5.100');
   });
 
   describe('isDivisible', () => {

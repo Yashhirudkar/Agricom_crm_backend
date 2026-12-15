@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/sequelize';
 import { Op } from 'sequelize';
@@ -20,8 +21,14 @@ import { Employee } from '../models/employee.model';
 import { Department } from '../../companies/models/department.model';
 import { Designation } from '../models/designation.model';
 import { User } from '../../users/models/user.model';
-import { LeaveRequestHandoverUser } from '../models/leave-request-handover-user.model';
-import { GetLeaveRequestsFilterDto } from '../dto/leave-requests.dto';
+import {
+  LeaveRequestHandoverUser,
+  HandoverApprovalStatus,
+} from '../models/leave-request-handover-user.model';
+import {
+  GetLeaveRequestsFilterDto,
+  GetHandoverRequestsFilterDto,
+} from '../dto/leave-requests.dto';
 
 /** ------------------------------------------------------------------ *
  *  Cursor encoding / decoding helpers
@@ -79,6 +86,47 @@ function decodeCursor(raw: string): CursorPayload {
   return { createdAt: createdAt, id: id };
 }
 
+function mapHandoverUser(hu: any) {
+  const emp = hu.employee || hu.user?.employee || null;
+  const fullName = emp?.firstName
+    ? `${emp.firstName} ${emp.lastName || ''}`.replace(/\s+/g, ' ').trim()
+    : hu.user?.name || `User #${hu.userId}`;
+  const employeeCode = emp?.employeeCode || null;
+  return {
+    id: hu.id,
+    userId: hu.userId,
+    employeeId: hu.employeeId || emp?.id || null,
+    employeeCode,
+    employeeName: fullName,
+    name: fullName,
+    displayLabel: employeeCode ? `${fullName} (${employeeCode})` : fullName,
+    email: hu.user?.email || null,
+    status: hu.status || HandoverApprovalStatus.PENDING,
+    approvedAt: hu.approvedAt || null,
+    rejectedAt: hu.rejectedAt || null,
+    rejectionReason: hu.rejectionReason || null,
+    remarks: hu.remarks || null,
+    assignedAt: hu.assignedAt || hu.createdAt || null,
+  };
+}
+
+function mapTimelineLogs(logs: any[]) {
+  return [...(logs || [])]
+    .sort((a, b) => {
+      const diff =
+        new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+      return diff !== 0 ? diff : (a.id || 0) - (b.id || 0);
+    })
+    .map((log: any) => ({
+      id: log.id,
+      action: log.action,
+      performedBy: log.performedBy,
+      performerName: log.performer?.name || null,
+      remarks: log.remarks,
+      createdAt: log.createdAt,
+    }));
+}
+
 @Injectable()
 export class LeaveRequestsQueryService {
   constructor(
@@ -88,6 +136,8 @@ export class LeaveRequestsQueryService {
     private readonly leaveApprovalStepModel: typeof LeaveApprovalStep,
     @InjectModel(EmployeeLeaveBalance)
     private readonly employeeLeaveBalanceModel: typeof EmployeeLeaveBalance,
+    @InjectModel(LeaveRequestHandoverUser)
+    private readonly handoverUserModel: typeof LeaveRequestHandoverUser,
   ) {}
 
   async getLeaveRequests(
@@ -103,6 +153,14 @@ export class LeaveRequestsQueryService {
           [Op.in]: [
             LeaveRequestStatus.CANCELLED,
             LeaveRequestStatus.CANCELLED_AFTER_APPROVAL,
+          ],
+        };
+      } else if (query.status === 'PENDING') {
+        where.status = {
+          [Op.in]: [
+            LeaveRequestStatus.PENDING,
+            LeaveRequestStatus.PENDING_HANDOVER,
+            LeaveRequestStatus.PENDING_HR_APPROVAL,
           ],
         };
       } else {
@@ -204,6 +262,12 @@ export class LeaveRequestsQueryService {
         },
         {
           model: LeaveApprovalLog,
+          as: 'logs',
+          separate: true,
+          order: [
+            ['createdAt', 'ASC'],
+            ['id', 'ASC'],
+          ],
           include: [
             {
               model: User,
@@ -224,6 +288,12 @@ export class LeaveRequestsQueryService {
           required: false,
           include: [
             {
+              model: Employee,
+              as: 'employee',
+              attributes: ['id', 'employeeCode', 'firstName', 'lastName'],
+              required: false,
+            },
+            {
               model: User,
               as: 'user',
               attributes: ['id', 'name', 'email'],
@@ -231,7 +301,7 @@ export class LeaveRequestsQueryService {
                 {
                   model: Employee,
                   as: 'employee',
-                  attributes: ['id', 'firstName', 'lastName'],
+                  attributes: ['id', 'employeeCode', 'firstName', 'lastName'],
                   required: false,
                 },
               ],
@@ -244,14 +314,16 @@ export class LeaveRequestsQueryService {
     });
 
     const mappedRows = rows.map((row) => {
-      const plainRow = row.get({ plain: true });
+      const plainRow = row.get({ plain: true }) as any;
 
       let approverName = null;
       let approverId = null;
       let approvedAt = null;
 
+      const rowLogs = plainRow.logs || plainRow.approvalLogs || [];
+
       // Extract approval log
-      const approvalLog = plainRow.approvalLogs?.find(
+      const approvalLog = rowLogs.find(
         (log: any) => log.action === 'APPROVED',
       );
       if (approvalLog) {
@@ -259,8 +331,9 @@ export class LeaveRequestsQueryService {
         approvedAt = approvalLog.createdAt;
         approverName = approvalLog.performer?.name || 'Former User';
       } else if (plainRow.status === LeaveRequestStatus.REJECTED) {
-        const rejectLog = plainRow.approvalLogs?.find(
-          (log: any) => log.action === 'REJECTED',
+        const rejectLog = rowLogs.find(
+          (log: any) =>
+            log.action === 'REJECTED' || log.action === 'HANDOVER_REJECTED',
         );
         if (rejectLog) {
           approverId = rejectLog.performedBy;
@@ -278,7 +351,7 @@ export class LeaveRequestsQueryService {
         (plainRow.status === LeaveRequestStatus.CANCELLED_AFTER_APPROVAL ||
           plainRow.status === LeaveRequestStatus.CANCELLED)
       ) {
-        const cancelLog = plainRow.approvalLogs?.find(
+        const cancelLog = rowLogs.find(
           (log: any) =>
             log.action === 'CANCELLED_AFTER_APPROVAL' ||
             log.action === 'CANCELLED',
@@ -291,18 +364,13 @@ export class LeaveRequestsQueryService {
         }
       }
 
-      const handoverUsers = (plainRow.handoverUsers || []).map((hu: any) => ({
-        id: hu.id,
-        userId: hu.userId,
-        name: hu.user?.employee?.firstName
-          ? `${hu.user.employee.firstName} ${hu.user.employee.lastName || ''}`.trim()
-          : hu.user?.name || `User #${hu.userId}`,
-        email: hu.user?.email || null,
-      }));
+      const handoverUsers = (plainRow.handoverUsers || []).map(mapHandoverUser);
+      const timeline = mapTimelineLogs(rowLogs);
 
       return {
         ...plainRow,
         handoverUsers,
+        timeline,
         approverId,
         approverName,
         approvedAt,
@@ -346,7 +414,22 @@ export class LeaveRequestsQueryService {
             },
           ],
         },
-        { model: LeaveApprovalLog, as: 'logs', separate: true, order: [['createdAt', 'DESC']] },
+        {
+          model: LeaveApprovalLog,
+          as: 'logs',
+          separate: true,
+          order: [
+            ['createdAt', 'ASC'],
+            ['id', 'ASC'],
+          ],
+          include: [
+            {
+              model: User,
+              as: 'performer',
+              attributes: ['id', 'name'],
+            },
+          ],
+        },
         {
           model: User,
           as: 'cancelledByUser',
@@ -359,6 +442,12 @@ export class LeaveRequestsQueryService {
           required: false,
           include: [
             {
+              model: Employee,
+              as: 'employee',
+              attributes: ['id', 'employeeCode', 'firstName', 'lastName'],
+              required: false,
+            },
+            {
               model: User,
               as: 'user',
               attributes: ['id', 'name', 'email'],
@@ -366,7 +455,7 @@ export class LeaveRequestsQueryService {
                 {
                   model: Employee,
                   as: 'employee',
-                  attributes: ['id', 'firstName', 'lastName'],
+                  attributes: ['id', 'employeeCode', 'firstName', 'lastName'],
                   required: false,
                 },
               ],
@@ -606,7 +695,11 @@ export class LeaveRequestsQueryService {
           stats.leaveTypesUsed[typeName] =
             (stats.leaveTypesUsed[typeName] || 0) + Number(req.totalDays || 0);
         }
-      } else if (req.status === LeaveRequestStatus.PENDING) {
+      } else if (
+        req.status === LeaveRequestStatus.PENDING ||
+        req.status === LeaveRequestStatus.PENDING_HANDOVER ||
+        req.status === LeaveRequestStatus.PENDING_HR_APPROVAL
+      ) {
         pendingApprovals++;
         if (stats) stats.pendingCount++;
       } else if (req.status === LeaveRequestStatus.REJECTED) {
@@ -734,7 +827,13 @@ export class LeaveRequestsQueryService {
     if (companyId) where.companyId = companyId;
 
     if (tab === 'PENDING') {
-      where.status = LeaveRequestStatus.PENDING;
+      // HR only sees requests that completed handover approvals (or legacy PENDING)
+      where.status = {
+        [Op.in]: [
+          LeaveRequestStatus.PENDING_HR_APPROVAL,
+          LeaveRequestStatus.PENDING,
+        ],
+      };
     } else {
       // HISTORY = all settled statuses (matches frontend: status !== 'PENDING')
       where.status = {
@@ -820,6 +919,12 @@ export class LeaveRequestsQueryService {
         },
         {
           model: LeaveApprovalLog,
+          as: 'logs',
+          separate: true,
+          order: [
+            ['createdAt', 'ASC'],
+            ['id', 'ASC'],
+          ],
           include: [
             {
               model: User,
@@ -840,6 +945,12 @@ export class LeaveRequestsQueryService {
           required: false,
           include: [
             {
+              model: Employee,
+              as: 'employee',
+              attributes: ['id', 'employeeCode', 'firstName', 'lastName'],
+              required: false,
+            },
+            {
               model: User,
               as: 'user',
               attributes: ['id', 'name', 'email'],
@@ -847,7 +958,7 @@ export class LeaveRequestsQueryService {
                 {
                   model: Employee,
                   as: 'employee',
-                  attributes: ['id', 'firstName', 'lastName'],
+                  attributes: ['id', 'employeeCode', 'firstName', 'lastName'],
                   required: false,
                 },
               ],
@@ -867,14 +978,16 @@ export class LeaveRequestsQueryService {
 
     // Derive approver name from audit log (same logic as existing getLeaveRequests)
     const items = rows.map((row) => {
-      const plain = row.get({ plain: true });
+      const plain = row.get({ plain: true }) as any;
 
       let approverName: string | null = null;
       let approverId: number | null = null;
       let approvedAt: string | null = null;
 
+      const rowLogs = plain.logs || plain.approvalLogs || [];
+
       // Extract approval log
-      const approvalLog = plain.approvalLogs?.find(
+      const approvalLog = rowLogs.find(
         (log: any) => log.action === 'APPROVED',
       );
       if (approvalLog) {
@@ -885,8 +998,9 @@ export class LeaveRequestsQueryService {
             : String(approvalLog.createdAt);
         approverName = approvalLog.performer?.name ?? 'Former User';
       } else if (plain.status === LeaveRequestStatus.REJECTED) {
-        const rejectLog = plain.approvalLogs?.find(
-          (log: any) => log.action === 'REJECTED',
+        const rejectLog = rowLogs.find(
+          (log: any) =>
+            log.action === 'REJECTED' || log.action === 'HANDOVER_REJECTED',
         );
         if (rejectLog) {
           approverId = rejectLog.performedBy;
@@ -911,7 +1025,7 @@ export class LeaveRequestsQueryService {
         (plain.status === LeaveRequestStatus.CANCELLED_AFTER_APPROVAL ||
           plain.status === LeaveRequestStatus.CANCELLED)
       ) {
-        const cancelLog = plain.approvalLogs?.find(
+        const cancelLog = rowLogs.find(
           (log: any) =>
             log.action === 'CANCELLED_AFTER_APPROVAL' ||
             log.action === 'CANCELLED',
@@ -929,18 +1043,13 @@ export class LeaveRequestsQueryService {
         }
       }
 
-      const handoverUsers = (plain.handoverUsers || []).map((hu: any) => ({
-        id: hu.id,
-        userId: hu.userId,
-        name: hu.user?.employee?.firstName
-          ? `${hu.user.employee.firstName} ${hu.user.employee.lastName || ''}`.trim()
-          : hu.user?.name || `User #${hu.userId}`,
-        email: hu.user?.email || null,
-      }));
+      const handoverUsers = (plain.handoverUsers || []).map(mapHandoverUser);
+      const timeline = mapTimelineLogs(rowLogs);
 
       return {
         ...plain,
         handoverUsers,
+        timeline,
         approverId,
         approverName,
         approvedAt,
@@ -1009,7 +1118,15 @@ export class LeaveRequestsQueryService {
       }),
 
       this.leaveRequestModel.count({
-        where: { ...companyWhere, status: LeaveRequestStatus.PENDING },
+        where: {
+          ...companyWhere,
+          status: {
+            [Op.in]: [
+              LeaveRequestStatus.PENDING_HR_APPROVAL,
+              LeaveRequestStatus.PENDING,
+            ],
+          },
+        },
       }),
 
       this.leaveRequestModel.count({
@@ -1057,6 +1174,285 @@ export class LeaveRequestsQueryService {
       pending,
       rejected,
       totalLeaveDays,
+    };
+  }
+
+  async getHandoverRequests(
+    companyId: number,
+    actor: any,
+    query: GetHandoverRequestsFilterDto,
+  ): Promise<{
+    data: any[];
+    meta: {
+      page: number;
+      limit: number;
+      total: number;
+      totalPages: number;
+      pendingCount: number;
+      assignedCount: number;
+    };
+  }> {
+    const actorUserId = actor?.userId;
+    const actorEmployeeId = actor?.employeeId;
+
+    if (!actorUserId && !actorEmployeeId) {
+      return {
+        data: [],
+        meta: {
+          page: 1,
+          limit: 20,
+          total: 0,
+          totalPages: 0,
+          pendingCount: 0,
+          assignedCount: 0,
+        },
+      };
+    }
+
+    const myMatchOr: any[] = [];
+    if (actorUserId) myMatchOr.push({ userId: actorUserId });
+    if (actorEmployeeId) myMatchOr.push({ employeeId: actorEmployeeId });
+
+    const allMyRows = await this.handoverUserModel.findAll({
+      where: { [Op.or]: myMatchOr },
+      include: [
+        {
+          model: LeaveRequest,
+          required: true,
+          where: { companyId },
+          attributes: ['id', 'status'],
+        },
+      ],
+      order: [['createdAt', 'DESC']],
+    });
+
+    const assignedCount = allMyRows.length;
+    const pendingCount = allMyRows.filter(
+      (r) =>
+        r.status === HandoverApprovalStatus.PENDING &&
+        r.leaveRequest?.status === LeaveRequestStatus.PENDING_HANDOVER,
+    ).length;
+
+    const tab = query?.tab || 'PENDING';
+    let filteredIds: number[];
+    if (tab === 'PENDING') {
+      filteredIds = allMyRows
+        .filter(
+          (r) =>
+            r.status === HandoverApprovalStatus.PENDING &&
+            r.leaveRequest?.status === LeaveRequestStatus.PENDING_HANDOVER,
+        )
+        .map((r) => r.leaveRequestId);
+    } else if (tab === 'HISTORY') {
+      filteredIds = allMyRows
+        .filter(
+          (r) =>
+            r.status !== HandoverApprovalStatus.PENDING ||
+            r.leaveRequest?.status !== LeaveRequestStatus.PENDING_HANDOVER,
+        )
+        .map((r) => r.leaveRequestId);
+    } else {
+      filteredIds = allMyRows.map((r) => r.leaveRequestId);
+    }
+
+    const page = Math.max(1, Number(query?.page) || 1);
+    const limit = Math.min(50, Math.max(1, Number(query?.limit) || 20));
+    const total = filteredIds.length;
+    const totalPages = Math.ceil(total / limit);
+
+    if (total === 0) {
+      return {
+        data: [],
+        meta: { page, limit, total: 0, totalPages: 0, pendingCount, assignedCount },
+      };
+    }
+
+    const rows = await this.leaveRequestModel.findAll({
+      where: { id: { [Op.in]: filteredIds }, companyId },
+      limit,
+      offset: (page - 1) * limit,
+      order: [['createdAt', 'DESC']],
+      include: [
+        {
+          model: Employee,
+          attributes: ['id', 'firstName', 'lastName', 'email', 'employeeCode'],
+          include: [
+            {
+              model: Department,
+              as: 'department',
+              attributes: ['id', 'name'],
+              required: false,
+            },
+            {
+              model: Designation,
+              as: 'designation',
+              attributes: ['id', 'name'],
+              required: false,
+            },
+          ],
+        },
+        { model: LeaveType, attributes: ['id', 'name', 'code', 'isPaid'] },
+        {
+          model: LeaveApprovalLog,
+          as: 'logs',
+          separate: true,
+          order: [
+            ['createdAt', 'ASC'],
+            ['id', 'ASC'],
+          ],
+          include: [
+            {
+              model: User,
+              as: 'performer',
+              attributes: ['id', 'name'],
+            },
+          ],
+        },
+        {
+          model: LeaveRequestHandoverUser,
+          as: 'handoverUsers',
+          required: false,
+          include: [
+            {
+              model: Employee,
+              as: 'employee',
+              attributes: ['id', 'employeeCode', 'firstName', 'lastName'],
+              required: false,
+            },
+            {
+              model: User,
+              as: 'user',
+              attributes: ['id', 'name', 'email'],
+              include: [
+                {
+                  model: Employee,
+                  as: 'employee',
+                  attributes: ['id', 'employeeCode', 'firstName', 'lastName'],
+                  required: false,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+
+    const data = rows.map((row) => {
+      const plain = row.get({ plain: true }) as any;
+      const handoverUsers = (plain.handoverUsers || []).map(mapHandoverUser);
+      const myHandover =
+        handoverUsers.find(
+          (hu: any) =>
+            hu.userId === actorUserId ||
+            (actorEmployeeId && hu.employeeId === actorEmployeeId),
+        ) || null;
+      const timeline = mapTimelineLogs(
+        plain.approvalLogs || plain.logs || [],
+      );
+
+      return {
+        ...plain,
+        handoverUsers,
+        myHandover,
+        timeline,
+      };
+    });
+
+    return {
+      data,
+      meta: { page, limit, total, totalPages, pendingCount, assignedCount },
+    };
+  }
+
+  async getLeaveTimeline(id: number, companyId: number, actor: any) {
+    const request = await this.leaveRequestModel.findOne({
+      where: { id, companyId },
+      include: [
+        {
+          model: Employee,
+          attributes: ['id', 'userId', 'firstName', 'lastName', 'employeeCode'],
+        },
+        { model: LeaveType, attributes: ['id', 'name', 'code'] },
+        {
+          model: LeaveApprovalLog,
+          as: 'logs',
+          separate: true,
+          order: [
+            ['createdAt', 'ASC'],
+            ['id', 'ASC'],
+          ],
+          include: [
+            {
+              model: User,
+              as: 'performer',
+              attributes: ['id', 'name'],
+            },
+          ],
+        },
+        {
+          model: LeaveRequestHandoverUser,
+          as: 'handoverUsers',
+          required: false,
+          include: [
+            {
+              model: Employee,
+              as: 'employee',
+              attributes: ['id', 'employeeCode', 'firstName', 'lastName'],
+              required: false,
+            },
+            {
+              model: User,
+              as: 'user',
+              attributes: ['id', 'name', 'email'],
+              include: [
+                {
+                  model: Employee,
+                  as: 'employee',
+                  attributes: ['id', 'employeeCode', 'firstName', 'lastName'],
+                  required: false,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+
+    if (!request) throw new NotFoundException('Leave request not found');
+
+    const plain = request.get({ plain: true }) as any;
+    const isApplicant =
+      (actor?.employeeId && plain.employeeId === actor.employeeId) ||
+      (actor?.userId && plain.employee?.userId === actor.userId);
+    const isHandover = (plain.handoverUsers || []).some(
+      (hu: any) =>
+        hu.userId === actor?.userId ||
+        (actor?.employeeId && hu.employeeId === actor.employeeId),
+    );
+    const hasReadOrApprove =
+      actor?.hasApprovePermission ||
+      (Array.isArray(actor?.permissions) &&
+        (actor.permissions.includes('leave:read') ||
+          actor.permissions.includes('leave:approve'))) ||
+      actor?.type === 'super_admin' ||
+      actor?.type === 'client_admin';
+
+    if (!isApplicant && !isHandover && !hasReadOrApprove) {
+      throw new ForbiddenException(
+        'You do not have permission to view this leave timeline',
+      );
+    }
+
+    return {
+      leaveRequestId: plain.id,
+      status: plain.status,
+      employee: plain.employee,
+      leaveType: plain.leaveType,
+      fromDate: plain.fromDate,
+      toDate: plain.toDate,
+      totalDays: plain.totalDays,
+      handoverUsers: (plain.handoverUsers || []).map(mapHandoverUser),
+      timeline: mapTimelineLogs(plain.logs || []),
     };
   }
 }

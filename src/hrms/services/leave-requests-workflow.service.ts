@@ -35,22 +35,18 @@ import {
   NotificationsService,
   NotificationType,
 } from '../../notifications/services/notifications.service';
-import { Employee } from '../models/employee.model';
-import { LeaveRequestHandoverUser } from '../models/leave-request-handover-user.model';
+import { Employee, EmployeeStatus } from '../models/employee.model';
+import {
+  LeaveRequestHandoverUser,
+  HandoverApprovalStatus,
+} from '../models/leave-request-handover-user.model';
+import { User } from '../../users/models/user.model';
 import { Notification } from '../../notifications/models/notification.model';
 import { LeaveCalculationService } from './leave-calculation.service';
-
-/** Safely convert a Sequelize DATEONLY value (string "YYYY-MM-DD" or Date) to "YYYY-MM-DD" string. */
-function toDateOnlyStr(value: Date | string | any): string {
-  if (!value) return '';
-  if (typeof value === 'string') return value.split('T')[0];
-  return new Date(value).toISOString().split('T')[0];
-}
-
-/** Extract year from a Sequelize DATEONLY column safely without UTC offset distortion. */
-function getYearFromDateOnly(value: Date | string | any): number {
-  return parseInt(toDateOnlyStr(value).substring(0, 4), 10);
-}
+import {
+  toDateOnlyStr,
+  getYearFromDateOnly,
+} from '../utils/leave-date.util';
 
 @Injectable()
 export class LeaveRequestsWorkflowService {
@@ -69,6 +65,8 @@ export class LeaveRequestsWorkflowService {
     private readonly employeeModel: typeof Employee,
     @InjectModel(LeaveRequestHandoverUser)
     private readonly leaveRequestHandoverUserModel: typeof LeaveRequestHandoverUser,
+    @InjectModel(User)
+    private readonly userModel: typeof User,
     @InjectModel(Notification)
     private readonly notificationModel: typeof Notification,
     private readonly attendanceGateway: AttendanceGateway,
@@ -77,14 +75,40 @@ export class LeaveRequestsWorkflowService {
     private readonly leaveCalculationService: LeaveCalculationService,
   ) {}
 
+  private async resolveActorDisplayName(actor?: any): Promise<string> {
+    if (actor?.userId) {
+      const emp = await this.employeeModel.findOne({
+        where: { userId: actor.userId },
+        attributes: ['firstName', 'lastName'],
+      });
+      if (emp) {
+        const full = `${emp.firstName || ''} ${emp.lastName || ''}`.trim();
+        if (full) return full;
+      }
+      const user = await this.userModel.findByPk(actor.userId, {
+        attributes: ['name', 'email'],
+      });
+      if (user?.name) return user.name;
+      if (user?.email) return user.email;
+    }
+    return actor?.name || 'Employee';
+  }
+
   private async handleHandoverOnLeaveCancelledOrRejected(
     leaveRequest: LeaveRequest,
     status: 'rejected' | 'cancelled',
+    excludeUserId?: number | null,
   ) {
     try {
       await this.notificationModel.destroy({
         where: {
-          referenceType: 'leave_handover',
+          referenceType: {
+            [Op.in]: [
+              'leave_handover',
+              'leave_handover_request',
+              'leave_handover_reminder',
+            ],
+          },
           referenceId: leaveRequest.id,
         },
       });
@@ -93,7 +117,9 @@ export class LeaveRequestsWorkflowService {
         where: { leaveRequestId: leaveRequest.id },
         attributes: ['userId'],
       });
-      const recipientIds = handoverRecords.map((h) => h.userId).filter(Boolean);
+      const recipientIds = handoverRecords
+        .map((h) => h.userId)
+        .filter((uid) => Boolean(uid) && uid !== excludeUserId);
 
       if (recipientIds.length > 0) {
         const emp = await this.employeeModel.findByPk(leaveRequest.employeeId);
@@ -111,10 +137,12 @@ export class LeaveRequestsWorkflowService {
           title: '🤝 Work Handover Update',
           payload: {
             message: `Work handover update: The leave request for ${empName} (${fromDateStr} to ${toDateStr}) has been ${status}. Your handover coverage is no longer required.`,
-            url: `/my-leaves?requestId=${leaveRequest.id}`,
+            url: `/my-leaves?tab=HANDOVER&requestId=${leaveRequest.id}`,
             entityType: 'LEAVE_REQUEST',
           },
           category: 'LEAVE',
+          companyId: leaveRequest.companyId,
+          skipAdminCopy: true,
         });
       }
     } catch (err) {
@@ -123,6 +151,523 @@ export class LeaveRequestsWorkflowService {
         err,
       );
     }
+  }
+
+  private normalizePersonName(name?: string | null): string {
+    return (name || '').trim().replace(/\s+/g, ' ').toLowerCase();
+  }
+
+  private async verifyActingHandoverEmployee(
+    companyId: number,
+    actor: any,
+    dto: {
+      employeeId?: number;
+      employeeCode?: string;
+      employeeName?: string;
+    },
+    handoverRows: LeaveRequestHandoverUser[],
+    transaction: any,
+  ): Promise<{ myRow: LeaveRequestHandoverUser; actorDisplayName: string }> {
+    const actorUserId = actor?.userId;
+    const actorEmployeeId = actor?.employeeId;
+
+    const empWhere: any = {
+      companyId,
+      userId: actorUserId,
+      status: {
+        [Op.notIn]: [
+          EmployeeStatus.DRAFT,
+          EmployeeStatus.ONBOARDING,
+          EmployeeStatus.TERMINATED,
+          EmployeeStatus.RESIGNED,
+        ],
+      },
+    };
+    if (actorEmployeeId) {
+      empWhere.id = actorEmployeeId;
+    }
+
+    const actorEmployee = await this.employeeModel.findOne({
+      where: empWhere,
+      include: [
+        {
+          model: User,
+          as: 'user',
+          attributes: ['id', 'name', 'isActive', 'status'],
+          required: false,
+        },
+      ],
+      transaction,
+    });
+
+    if (!actorEmployee) {
+      throw new ForbiddenException(
+        'Active employee profile in this company is required for work handover action',
+      );
+    }
+
+    if (
+      actorEmployee.user &&
+      (actorEmployee.user.isActive === false ||
+        ['inactive', 'suspended'].includes(
+          (actorEmployee.user.status || '').toLowerCase(),
+        ))
+    ) {
+      throw new ForbiddenException(
+        'Your user account is inactive for work handover approval',
+      );
+    }
+
+    if (
+      dto?.employeeId !== undefined &&
+      dto?.employeeId !== null &&
+      Number(dto.employeeId) !== actorEmployee.id
+    ) {
+      throw new BadRequestException(
+        'Work handover Employee ID does not match the acting employee',
+      );
+    }
+
+    if (
+      dto?.employeeCode &&
+      dto.employeeCode.trim().toLowerCase() !==
+        (actorEmployee.employeeCode || '').trim().toLowerCase()
+    ) {
+      throw new BadRequestException(
+        'Work handover Employee Code does not match the acting employee',
+      );
+    }
+
+    if (dto?.employeeName) {
+      const target = this.normalizePersonName(dto.employeeName);
+      const candidates = new Set<string>();
+      const fl = this.normalizePersonName(
+        `${actorEmployee.firstName || ''} ${actorEmployee.lastName || ''}`,
+      );
+      if (fl) candidates.add(fl);
+      if (actorEmployee.middleName) {
+        const fml = this.normalizePersonName(
+          `${actorEmployee.firstName || ''} ${actorEmployee.middleName || ''} ${actorEmployee.lastName || ''}`,
+        );
+        if (fml) candidates.add(fml);
+      }
+      if (!candidates.has(target)) {
+        throw new BadRequestException(
+          'Work handover Employee ID and Employee Name do not match the same employee',
+        );
+      }
+    }
+
+    const myRow = handoverRows.find((row) =>
+      row.employeeId
+        ? row.employeeId === actorEmployee.id && row.userId === actorUserId
+        : row.userId === actorUserId,
+    );
+
+    if (!myRow) {
+      throw new ForbiddenException(
+        'You are not assigned as a work handover employee for this leave request',
+      );
+    }
+
+    const fullName = `${actorEmployee.firstName || ''} ${actorEmployee.lastName || ''}`
+      .replace(/\s+/g, ' ')
+      .trim();
+    const actorDisplayName = actorEmployee.employeeCode
+      ? `${fullName} (${actorEmployee.employeeCode})`
+      : fullName || (await this.resolveActorDisplayName(actor));
+
+    return { myRow, actorDisplayName };
+  }
+
+  async handoverApprove(
+    requestId: number,
+    companyId: number,
+    actor: any,
+    dto: {
+      remarks?: string;
+      employeeId?: number;
+      employeeCode?: string;
+      employeeName?: string;
+    },
+    getHrRecipients: (
+      companyId: number,
+      managerId?: number,
+    ) => Promise<number[]>,
+    getFallbackEmployeeIdForAdmin: (companyId: number) => Promise<number | null>,
+  ): Promise<{ message: string; status: string; forwardedToHr: boolean }> {
+    const actorUserId = actor?.userId;
+    const actorEmployeeId = actor?.employeeId;
+    if (!actorUserId) {
+      throw new ForbiddenException('User context is required');
+    }
+
+    const t = await this.leaveRequestModel.sequelize.transaction();
+    let forwardedToHr = false;
+    let remainingCount = 0;
+    let applicantEmp: Employee | null = null;
+    let leaveRequest: LeaveRequest | null = null;
+    let actorName = 'Colleague';
+
+    try {
+      leaveRequest = await this.leaveRequestModel.findOne({
+        where: { id: requestId, companyId },
+        transaction: t,
+        lock: t.LOCK.UPDATE,
+      });
+      if (!leaveRequest) throw new NotFoundException('Leave request not found');
+
+      if (leaveRequest.status !== LeaveRequestStatus.PENDING_HANDOVER) {
+        throw new BadRequestException(
+          `Cannot approve work handover when leave status is ${leaveRequest.status}`,
+        );
+      }
+
+      const handoverRows = await this.leaveRequestHandoverUserModel.findAll({
+        where: { leaveRequestId: requestId },
+        order: [['id', 'ASC']],
+        transaction: t,
+        lock: t.LOCK.UPDATE,
+      });
+
+      const { myRow, actorDisplayName } =
+        await this.verifyActingHandoverEmployee(
+          companyId,
+          actor,
+          dto,
+          handoverRows,
+          t,
+        );
+
+      if (myRow.status === HandoverApprovalStatus.APPROVED) {
+        throw new BadRequestException(
+          'You have already approved this work handover request',
+        );
+      }
+      if (myRow.status === HandoverApprovalStatus.REJECTED) {
+        throw new BadRequestException(
+          'This work handover request has already been rejected',
+        );
+      }
+
+      actorName = actorDisplayName;
+      const now = new Date();
+      const cleanRemarks = dto?.remarks?.trim() || null;
+
+      await myRow.update(
+        {
+          status: HandoverApprovalStatus.APPROVED,
+          approvedAt: now,
+          remarks: cleanRemarks,
+        },
+        { transaction: t },
+      );
+
+      await this.leaveApprovalLogModel.create(
+        {
+          leaveRequestId: leaveRequest.id,
+          action: LeaveAction.HANDOVER_APPROVED,
+          performedBy: actorUserId,
+          remarks: cleanRemarks
+            ? `${actorName} Approved (${cleanRemarks})`
+            : `${actorName} Approved`,
+        },
+        { transaction: t },
+      );
+
+      const pendingOthers = handoverRows.filter(
+        (r) =>
+          r.id !== myRow.id && r.status !== HandoverApprovalStatus.APPROVED,
+      );
+      remainingCount = pendingOthers.length;
+
+      applicantEmp = await this.employeeModel.findByPk(leaveRequest.employeeId, {
+        transaction: t,
+      });
+
+      if (remainingCount === 0) {
+        forwardedToHr = true;
+        await leaveRequest.update(
+          { status: LeaveRequestStatus.PENDING_HR_APPROVAL },
+          { transaction: t },
+        );
+
+        const existingStep = await this.leaveApprovalStepModel.findOne({
+          where: {
+            leaveRequestId: leaveRequest.id,
+            level: leaveRequest.currentApprovalLevel,
+          },
+          transaction: t,
+        });
+
+        if (!existingStep) {
+          let approverId = applicantEmp?.managerId || null;
+          if (!approverId) {
+            approverId = await getFallbackEmployeeIdForAdmin(companyId);
+          }
+          if (approverId) {
+            await this.leaveApprovalStepModel.create(
+              {
+                leaveRequestId: leaveRequest.id,
+                approverId,
+                level: 1,
+                status: ApprovalStepStatus.PENDING,
+              },
+              { transaction: t },
+            );
+          }
+        }
+
+        await this.leaveApprovalLogModel.create(
+          {
+            leaveRequestId: leaveRequest.id,
+            action: LeaveAction.FORWARDED_TO_HR,
+            performedBy: actorUserId,
+            remarks: 'Forwarded to HR',
+          },
+          { transaction: t },
+        );
+      }
+
+      await t.commit();
+    } catch (err) {
+      await t.rollback();
+      throw err;
+    }
+
+    // Post-commit notifications
+    const fromDateStr = toDateOnlyStr(leaveRequest.fromDate);
+    const toDateStr = toDateOnlyStr(leaveRequest.toDate);
+
+    if (applicantEmp?.userId) {
+      try {
+        await this.notificationsService.createNotification({
+          recipients: [applicantEmp.userId],
+          type: NotificationType.HR,
+          referenceType: 'leave_handover_approved',
+          referenceId: leaveRequest.id,
+          title: forwardedToHr
+            ? '✅ All Work Handovers Approved'
+            : '✅ Work Handover Approved',
+          payload: {
+            message: forwardedToHr
+              ? `${actorName} approved your work handover (${fromDateStr} to ${toDateStr}). All handover approvals are complete and your request has been forwarded to HR.`
+              : `${actorName} approved your work handover (${fromDateStr} to ${toDateStr}). Waiting for ${remainingCount} remaining handover approval(s).`,
+            url: `/my-leaves?requestId=${leaveRequest.id}`,
+            entityType: 'LEAVE_REQUEST',
+          },
+          category: 'LEAVE',
+          companyId,
+          skipAdminCopy: true,
+        });
+      } catch (notifErr) {
+        console.error(
+          '[LeaveRequestsWorkflowService] Failed to notify applicant on handover approval:',
+          notifErr,
+        );
+      }
+    }
+
+    if (forwardedToHr) {
+      try {
+        const recipients = await getHrRecipients(
+          companyId,
+          applicantEmp?.managerId,
+        );
+        const applicantFullName = applicantEmp
+          ? `${applicantEmp.firstName} ${applicantEmp.lastName}`.trim()
+          : 'Employee';
+        await this.notificationsService.createNotification({
+          recipients,
+          type: NotificationType.HR,
+          referenceType: 'leave_applied',
+          referenceId: leaveRequest.id,
+          title: '📄 Leave Request Ready for HR Approval',
+          payload: {
+            message: `Leave request by ${applicantFullName} (${fromDateStr} to ${toDateStr}) has completed all work handover approvals and is awaiting HR approval.`,
+            url: `/leave-approvals?requestId=${leaveRequest.id}`,
+            entityType: 'LEAVE_REQUEST',
+          },
+          category: 'LEAVE',
+          companyId,
+        });
+      } catch (hrNotifErr) {
+        console.error(
+          '[LeaveRequestsWorkflowService] Failed to notify HR after handover completion:',
+          hrNotifErr,
+        );
+      }
+    }
+
+    return {
+      message: forwardedToHr
+        ? 'Work handover approved. All handover approvals completed and forwarded to HR.'
+        : 'Work handover approved. Waiting for remaining handover employee(s).',
+      status: forwardedToHr
+        ? LeaveRequestStatus.PENDING_HR_APPROVAL
+        : LeaveRequestStatus.PENDING_HANDOVER,
+      forwardedToHr,
+    };
+  }
+
+  async handoverReject(
+    requestId: number,
+    companyId: number,
+    actor: any,
+    dto: {
+      reason: string;
+      employeeId?: number;
+      employeeCode?: string;
+      employeeName?: string;
+    },
+  ): Promise<{ message: string }> {
+    const actorUserId = actor?.userId;
+    const actorEmployeeId = actor?.employeeId;
+    if (!actorUserId) {
+      throw new ForbiddenException('User context is required');
+    }
+
+    const reason = dto?.reason?.trim();
+    if (!reason) {
+      throw new BadRequestException('Rejection reason is mandatory');
+    }
+
+    const t = await this.leaveRequestModel.sequelize.transaction();
+    let leaveRequest: LeaveRequest | null = null;
+    let applicantEmp: Employee | null = null;
+    let actorName = 'Colleague';
+
+    try {
+      leaveRequest = await this.leaveRequestModel.findOne({
+        where: { id: requestId, companyId },
+        transaction: t,
+        lock: t.LOCK.UPDATE,
+      });
+      if (!leaveRequest) throw new NotFoundException('Leave request not found');
+
+      if (leaveRequest.status !== LeaveRequestStatus.PENDING_HANDOVER) {
+        throw new BadRequestException(
+          `Cannot reject work handover when leave status is ${leaveRequest.status}`,
+        );
+      }
+
+      const handoverRows = await this.leaveRequestHandoverUserModel.findAll({
+        where: { leaveRequestId: requestId },
+        order: [['id', 'ASC']],
+        transaction: t,
+        lock: t.LOCK.UPDATE,
+      });
+
+      const { myRow, actorDisplayName } =
+        await this.verifyActingHandoverEmployee(
+          companyId,
+          actor,
+          dto,
+          handoverRows,
+          t,
+        );
+
+      if (myRow.status !== HandoverApprovalStatus.PENDING) {
+        throw new BadRequestException(
+          `Work handover has already been ${myRow.status.toLowerCase()}`,
+        );
+      }
+
+      actorName = actorDisplayName;
+      const now = new Date();
+
+      await myRow.update(
+        {
+          status: HandoverApprovalStatus.REJECTED,
+          rejectedAt: now,
+          rejectionReason: reason,
+          remarks: reason,
+        },
+        { transaction: t },
+      );
+
+      await leaveRequest.update(
+        {
+          status: LeaveRequestStatus.REJECTED,
+          rejectedReason: `Rejected by Work Handover (${actorName}): ${reason}`,
+        },
+        { transaction: t },
+      );
+
+      const year = getYearFromDateOnly(leaveRequest.fromDate);
+      const balance = await this.employeeLeaveBalanceModel.findOne({
+        where: {
+          employeeId: leaveRequest.employeeId,
+          leaveTypeId: leaveRequest.leaveTypeId,
+          year,
+        },
+        transaction: t,
+        lock: t.LOCK.UPDATE,
+      });
+
+      if (balance) {
+        const totalDays = Number(leaveRequest.totalDays);
+        await balance.update(
+          {
+            pendingDays: Math.max(0, Number(balance.pendingDays) - totalDays),
+            remainingDays: Number(balance.remainingDays) + totalDays,
+          },
+          { transaction: t },
+        );
+      }
+
+      await this.leaveApprovalLogModel.create(
+        {
+          leaveRequestId: leaveRequest.id,
+          action: LeaveAction.HANDOVER_REJECTED,
+          performedBy: actorUserId,
+          remarks: `${actorName} Rejected: ${reason}`,
+        },
+        { transaction: t },
+      );
+
+      applicantEmp = await this.employeeModel.findByPk(leaveRequest.employeeId, {
+        transaction: t,
+      });
+
+      await t.commit();
+    } catch (err) {
+      await t.rollback();
+      throw err;
+    }
+
+    await this.handleHandoverOnLeaveCancelledOrRejected(
+      leaveRequest,
+      'rejected',
+      actorUserId,
+    );
+
+    if (applicantEmp?.userId) {
+      try {
+        await this.notificationsService.createNotification({
+          recipients: [applicantEmp.userId],
+          type: NotificationType.HR,
+          referenceType: 'leave_rejected',
+          referenceId: leaveRequest.id,
+          title: '❌ Leave Rejected by Work Handover',
+          payload: {
+            message: `Your leave request (${toDateOnlyStr(leaveRequest.fromDate)} to ${toDateOnlyStr(leaveRequest.toDate)}) was rejected by ${actorName}. Reason: ${reason}`,
+            url: `/my-leaves?requestId=${leaveRequest.id}`,
+            entityType: 'LEAVE_REQUEST',
+          },
+          category: 'LEAVE',
+          companyId,
+          skipAdminCopy: true,
+        });
+      } catch (notifErr) {
+        console.error(
+          '[LeaveRequestsWorkflowService] Failed to notify applicant on handover rejection:',
+          notifErr,
+        );
+      }
+    }
+
+    return { message: 'Work handover rejected and leave request marked as rejected' };
   }
 
   async approveLeave(
@@ -151,13 +696,38 @@ export class LeaveRequestsWorkflowService {
         );
       }
 
-      if (leaveRequest.status !== LeaveRequestStatus.PENDING) {
+      if (leaveRequest.status === LeaveRequestStatus.PENDING_HANDOVER) {
+        throw new BadRequestException(
+          'Cannot approve leave request while work handover approvals are pending.',
+        );
+      }
+
+      if (
+        leaveRequest.status !== LeaveRequestStatus.PENDING_HR_APPROVAL &&
+        leaveRequest.status !== LeaveRequestStatus.PENDING
+      ) {
         throw new BadRequestException(
           `Cannot approve a leave request that is ${leaveRequest.status}`,
         );
       }
 
-      const step = await this.leaveApprovalStepModel.findOne({
+      if (leaveRequest.status === LeaveRequestStatus.PENDING_HR_APPROVAL) {
+        const incompleteHandovers =
+          await this.leaveRequestHandoverUserModel.count({
+            where: {
+              leaveRequestId: requestId,
+              status: { [Op.ne]: HandoverApprovalStatus.APPROVED },
+            },
+            transaction: t,
+          });
+        if (incompleteHandovers > 0) {
+          throw new BadRequestException(
+            'All selected work handover employees must approve before HR approval.',
+          );
+        }
+      }
+
+      let step = await this.leaveApprovalStepModel.findOne({
         where: {
           leaveRequestId: requestId,
           level: leaveRequest.currentApprovalLevel,
@@ -167,9 +737,6 @@ export class LeaveRequestsWorkflowService {
         lock: t.LOCK.UPDATE,
       });
 
-      if (!step)
-        throw new BadRequestException('No pending approval step found');
-
       const hasApprovePerm =
         actor?.hasApprovePermission ||
         (Array.isArray(actor?.permissions) &&
@@ -177,6 +744,25 @@ export class LeaveRequestsWorkflowService {
             actor.permissions.includes('leave:approve_leave'))) ||
         actor?.type === 'super_admin' ||
         actor?.type === 'client_admin';
+
+      if (!step) {
+        if (
+          leaveRequest.status === LeaveRequestStatus.PENDING_HR_APPROVAL &&
+          hasApprovePerm
+        ) {
+          step = await this.leaveApprovalStepModel.create(
+            {
+              leaveRequestId: requestId,
+              approverId,
+              level: leaveRequest.currentApprovalLevel,
+              status: ApprovalStepStatus.PENDING,
+            },
+            { transaction: t },
+          );
+        } else {
+          throw new BadRequestException('No pending approval step found');
+        }
+      }
 
       if (step.approverId !== approverId && !hasApprovePerm) {
         throw new ForbiddenException(
@@ -328,7 +914,12 @@ export class LeaveRequestsWorkflowService {
           leaveRequestId: leaveRequest.id,
           action: LeaveAction.APPROVED,
           performedBy: actor?.userId || null,
-          remarks: dto.remarks || `Approved at level ${step.level}`,
+          remarks:
+            dto.remarks ||
+            ((leaveRequest.status as LeaveRequestStatus) ===
+            LeaveRequestStatus.APPROVED
+              ? 'HR Approved — Leave Completed'
+              : `Approved at level ${step.level}`),
         },
         { transaction: t },
       );
@@ -349,10 +940,13 @@ export class LeaveRequestsWorkflowService {
               referenceId: leaveRequest.id,
               title: '✅ Leave Approved',
               payload: {
-                message: `Your leave request from ${toDateOnlyStr(leaveRequest.fromDate)} to ${toDateOnlyStr(leaveRequest.toDate)} has been approved.`,
-                url: '/attendance/my-leaves',
+                message: `Your leave request from ${toDateOnlyStr(leaveRequest.fromDate)} to ${toDateOnlyStr(leaveRequest.toDate)} has been approved by HR.`,
+                url: `/my-leaves?requestId=${leaveRequest.id}`,
+                entityType: 'LEAVE_REQUEST',
               },
               category: 'LEAVE',
+              companyId,
+              skipAdminCopy: true,
             });
           }
         } catch (notifErr) {
@@ -409,13 +1003,27 @@ export class LeaveRequestsWorkflowService {
         );
       }
 
-      if (leaveRequest.status !== LeaveRequestStatus.PENDING) {
+      if (leaveRequest.status === LeaveRequestStatus.PENDING_HANDOVER) {
+        throw new BadRequestException(
+          'Cannot reject leave from HR while work handover approvals are pending.',
+        );
+      }
+
+      if (
+        leaveRequest.status !== LeaveRequestStatus.PENDING_HR_APPROVAL &&
+        leaveRequest.status !== LeaveRequestStatus.PENDING
+      ) {
         throw new BadRequestException(
           `Cannot reject a leave request that is ${leaveRequest.status}`,
         );
       }
 
-      const step = await this.leaveApprovalStepModel.findOne({
+      const rejectReason = dto.reason?.trim();
+      if (!rejectReason) {
+        throw new BadRequestException('Rejection reason is mandatory');
+      }
+
+      let step = await this.leaveApprovalStepModel.findOne({
         where: {
           leaveRequestId: requestId,
           level: leaveRequest.currentApprovalLevel,
@@ -425,9 +1033,6 @@ export class LeaveRequestsWorkflowService {
         lock: t.LOCK.UPDATE,
       });
 
-      if (!step)
-        throw new BadRequestException('No pending approval step found');
-
       const hasApprovePerm =
         actor?.hasApprovePermission ||
         (Array.isArray(actor?.permissions) &&
@@ -435,6 +1040,25 @@ export class LeaveRequestsWorkflowService {
             actor.permissions.includes('leave:approve_leave'))) ||
         actor?.type === 'super_admin' ||
         actor?.type === 'client_admin';
+
+      if (!step) {
+        if (
+          leaveRequest.status === LeaveRequestStatus.PENDING_HR_APPROVAL &&
+          hasApprovePerm
+        ) {
+          step = await this.leaveApprovalStepModel.create(
+            {
+              leaveRequestId: requestId,
+              approverId,
+              level: leaveRequest.currentApprovalLevel,
+              status: ApprovalStepStatus.PENDING,
+            },
+            { transaction: t },
+          );
+        } else {
+          throw new BadRequestException('No pending approval step found');
+        }
+      }
 
       if (step.approverId !== approverId && !hasApprovePerm) {
         throw new ForbiddenException(
@@ -511,9 +1135,12 @@ export class LeaveRequestsWorkflowService {
             title: '❌ Leave Rejected',
             payload: {
               message: `Your leave request from ${toDateOnlyStr(leaveRequest.fromDate)} to ${toDateOnlyStr(leaveRequest.toDate)} has been rejected. Reason: ${dto.reason || 'None'}`,
-              url: '/attendance/my-leaves',
+              url: `/my-leaves?requestId=${leaveRequest.id}`,
+              entityType: 'LEAVE_REQUEST',
             },
             category: 'LEAVE',
+            companyId,
+            skipAdminCopy: true,
           });
         }
       } catch (notifErr) {
@@ -812,12 +1439,14 @@ export class LeaveRequestsWorkflowService {
         'cancelled',
       );
 
-      // Trigger notification on cancellation
-      try {
-        const emp = await this.employeeModel.findByPk(leaveRequest.employeeId);
-        if (emp) {
-          const recipients = new Set<number>();
-          if (emp.userId) recipients.add(emp.userId);
+      // Only notify HR/Managers if the leave had already reached HR approval stage
+      if (oldStatus !== LeaveRequestStatus.PENDING_HANDOVER) {
+        // Trigger notification on cancellation
+        try {
+          const emp = await this.employeeModel.findByPk(leaveRequest.employeeId);
+          if (emp) {
+            const recipients = new Set<number>();
+            if (emp.userId) recipients.add(emp.userId);
 
           // Add manager
           if (emp.managerId) {
@@ -933,24 +1562,27 @@ export class LeaveRequestsWorkflowService {
             recipients.add((superAdmin as any).id);
           }
 
-          await this.notificationsService.createNotification({
-            recipients: Array.from(recipients).filter(Boolean),
-            type: NotificationType.HR,
-            referenceType: 'leave_cancelled',
-            referenceId: leaveRequest.id,
-            title: '📄 Leave Cancelled',
-            payload: {
-              message: `Leave request for ${emp.firstName} ${emp.lastName} from ${toDateOnlyStr(leaveRequest.fromDate)} to ${toDateOnlyStr(leaveRequest.toDate)} has been cancelled.`,
-              url: '/attendance/leave-approvals',
-            },
-            category: 'LEAVE',
-          });
+            await this.notificationsService.createNotification({
+              recipients: Array.from(recipients).filter(Boolean),
+              type: NotificationType.HR,
+              referenceType: 'leave_cancelled',
+              referenceId: leaveRequest.id,
+              title: '📄 Leave Cancelled',
+              payload: {
+                message: `Leave request for ${emp.firstName} ${emp.lastName} from ${toDateOnlyStr(leaveRequest.fromDate)} to ${toDateOnlyStr(leaveRequest.toDate)} has been cancelled.`,
+                url: `/leave-approvals?requestId=${leaveRequest.id}`,
+                entityType: 'LEAVE_REQUEST',
+              },
+              category: 'LEAVE',
+              companyId,
+            });
+          }
+        } catch (notifErr) {
+          console.error(
+            '[LeaveRequestsWorkflowService] Failed to send leave cancellation notification:',
+            notifErr,
+          );
         }
-      } catch (notifErr) {
-        console.error(
-          '[LeaveRequestsWorkflowService] Failed to send leave cancellation notification:',
-          notifErr,
-        );
       }
 
       // Dispatch real-time socket event for manager approvals and employee views

@@ -26,6 +26,7 @@ export interface CreateNotificationDto {
   category?: string;
   companyId?: number;
   payload?: any;
+  skipAdminCopy?: boolean;
 }
 
 @Injectable()
@@ -46,7 +47,7 @@ export class NotificationsService {
 
     // 2. Fetch recipient client associations to copy notifications to organization admins
     let prefByUserId: Map<number, UserPreference> | null = null;
-    if (validRecipients.length > 0) {
+    if (validRecipients.length > 0 && !dto.skipAdminCopy) {
       try {
         const recipientsProfiles = await this.userModel.findAll({
           where: { id: validRecipients, isActive: true },

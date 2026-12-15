@@ -121,7 +121,15 @@ describe('LogisticsService - Purchase Contracts Queue & Tab Routing', () => {
       },
     });
     expect(mockQuoteModel.findAll).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { companyId: 7 } }),
+      expect.objectContaining({
+        where: { companyId: 7 },
+        include: expect.arrayContaining([
+          expect.objectContaining({
+            as: 'freightRoutes',
+            attributes: ['id', 'quoteId', 'origin', 'destination'],
+          }),
+        ]),
+      }),
     );
   });
 

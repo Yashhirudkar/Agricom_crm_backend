@@ -1993,7 +1993,7 @@ export class LogisticsService implements OnModuleInit {
             model: this.sequelize.models.FreightRoute,
             as: 'freightRoutes',
             separate: true,
-            attributes: ['id', 'freightQuoteId', 'origin', 'destination'],
+            attributes: ['id', 'quoteId', 'origin', 'destination'],
             required: false,
           },
           {
@@ -2007,6 +2007,7 @@ export class LogisticsService implements OnModuleInit {
                 as: 'enquiry',
                 required: false,
                 attributes: [
+                  'id',
                   'originCountryId',
                   'originCity',
                   'originPort',
@@ -2024,12 +2025,12 @@ export class LogisticsService implements OnModuleInit {
       }),
       (this.sequelize.models.Port as any).findAll({
         where: { isActive: true },
-        attributes: ['portName'],
+        attributes: ['id', 'portName'],
         include: [
           {
             model: this.sequelize.models.Country,
             as: 'country',
-            attributes: ['name'],
+            attributes: ['id', 'name'],
             required: true,
           },
         ],

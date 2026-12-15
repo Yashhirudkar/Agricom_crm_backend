@@ -24,7 +24,10 @@ import { LeaveType } from '../models/leave-type.model';
 import { Employee, EmployeeStatus } from '../models/employee.model';
 import { CompanyHrPolicy } from '../../companies/models/company-hr-policy.model';
 import { Shift } from '../../attendance/models/shift.model';
-import { LeaveRequestHandoverUser } from '../models/leave-request-handover-user.model';
+import {
+  LeaveRequestHandoverUser,
+  HandoverApprovalStatus,
+} from '../models/leave-request-handover-user.model';
 import { User } from '../../users/models/user.model';
 import { UserCompany } from '../../users/models/user-company.model';
 import { Holiday } from '../../holidays/models/holiday.model';
@@ -40,6 +43,10 @@ import {
   CancelLeaveDto,
   CancelApprovedLeaveDto,
   GetLeaveRequestsFilterDto,
+  HandoverApproveDto,
+  HandoverRejectDto,
+  GetHandoverRequestsFilterDto,
+  HandoverEmployeeDto,
 } from '../dto/leave-requests.dto';
 import {
   AttendanceRecord,
@@ -52,20 +59,65 @@ import {
   NotificationType,
 } from '../../notifications/services/notifications.service';
 import { LeaveCalculationService } from './leave-calculation.service';
+import {
+  parseCalendarDate,
+  toDateOnlyStr,
+  getYearFromDateOnly,
+  getTodayDateStr,
+  diffCalendarDays,
+  datesOverlapInclusive,
+} from '../utils/leave-date.util';
 import * as crypto from 'crypto';
 import * as path from 'path';
 
-/** Safely convert a Sequelize DATEONLY value (string "YYYY-MM-DD" or Date) to "YYYY-MM-DD" string. */
-function toDateOnlyStr(value: Date | string | any): string {
-  if (!value) return '';
-  if (typeof value === 'string') return value.split('T')[0];
-  return new Date(value).toISOString().split('T')[0];
+function normalizePersonName(name?: string | null): string {
+  return (name || '').trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
-/** Extract year from a Sequelize DATEONLY column safely without UTC offset distortion. */
-function getYearFromDateOnly(value: Date | string | any): number {
-  return parseInt(toDateOnlyStr(value).substring(0, 4), 10);
+function getEmployeeFullName(emp: {
+  firstName?: string | null;
+  middleName?: string | null;
+  lastName?: string | null;
+}): string {
+  return `${emp.firstName || ''} ${emp.lastName || ''}`
+    .replace(/\s+/g, ' ')
+    .trim();
 }
+
+function doesEmployeeNameMatch(
+  emp: {
+    firstName?: string | null;
+    middleName?: string | null;
+    lastName?: string | null;
+    user?: { name?: string | null } | null;
+  },
+  providedName?: string | null,
+): boolean {
+  const target = normalizePersonName(providedName);
+  if (!target) return false;
+  const candidates = new Set<string>();
+  const firstLast = normalizePersonName(
+    `${emp.firstName || ''} ${emp.lastName || ''}`,
+  );
+  if (firstLast) candidates.add(firstLast);
+  if (emp.middleName) {
+    const firstMidLast = normalizePersonName(
+      `${emp.firstName || ''} ${emp.middleName || ''} ${emp.lastName || ''}`,
+    );
+    if (firstMidLast) candidates.add(firstMidLast);
+  }
+  if (candidates.size === 0 && emp.user?.name) {
+    candidates.add(normalizePersonName(emp.user.name));
+  }
+  return candidates.has(target);
+}
+
+const ACTIVE_OVERLAP_STATUSES = [
+  LeaveRequestStatus.PENDING,
+  LeaveRequestStatus.PENDING_HANDOVER,
+  LeaveRequestStatus.PENDING_HR_APPROVAL,
+  LeaveRequestStatus.APPROVED,
+];
 
 @Injectable()
 export class LeaveRequestsService {
@@ -128,13 +180,22 @@ export class LeaveRequestsService {
       whereEmp[Op.or] = [
         { firstName: { [Op.iLike]: pattern } },
         { lastName: { [Op.iLike]: pattern } },
+        { employeeCode: { [Op.iLike]: pattern } },
         { email: { [Op.iLike]: pattern } },
       ];
     }
 
     const employees = await this.employeeModel.findAll({
       where: whereEmp,
-      attributes: ['id', 'userId', 'firstName', 'lastName', 'email', 'status'],
+      attributes: [
+        'id',
+        'userId',
+        'employeeCode',
+        'firstName',
+        'lastName',
+        'email',
+        'status',
+      ],
       include: [
         {
           model: User,
@@ -178,20 +239,21 @@ export class LeaveRequestsService {
     });
 
     return activeEmployees.map((emp) => {
-      const rawName = `${emp.firstName || ''} ${emp.lastName || ''}`
-        .replace(/\s+/g, ' ')
-        .trim();
+      const rawName = getEmployeeFullName(emp);
       const displayName =
         rawName ||
         emp.user?.name ||
         emp.email ||
         `User #${emp.userId || emp.id}`;
       const resolvedUserId = emp.userId || emp.user?.id || emp.id;
+      const code = emp.employeeCode || `EMP-${emp.id}`;
       return {
-        value: resolvedUserId,
-        label: displayName.toUpperCase(),
+        value: emp.id,
+        label: `${displayName} (${code})`,
         userId: resolvedUserId,
         employeeId: emp.id,
+        employeeCode: code,
+        employeeName: displayName,
         email: emp.email || emp.user?.email,
       };
     });
@@ -332,6 +394,309 @@ export class LeaveRequestsService {
     });
   }
 
+  private async assertNoOverlappingActiveLeave(params: {
+    employeeId: number;
+    companyId: number;
+    fromDateStr: string;
+    toDateStr: string;
+    isHalfDay?: boolean;
+    halfDayType?: string | null;
+    excludeLeaveId?: number;
+    transaction?: any;
+  }): Promise<void> {
+    const {
+      employeeId,
+      companyId,
+      fromDateStr,
+      toDateStr,
+      isHalfDay,
+      halfDayType,
+      excludeLeaveId,
+      transaction,
+    } = params;
+
+    const where: any = {
+      employeeId,
+      companyId,
+      status: { [Op.in]: ACTIVE_OVERLAP_STATUSES },
+      cancelledAfterApproval: { [Op.ne]: true },
+      fromDate: { [Op.lte]: toDateStr },
+      toDate: { [Op.gte]: fromDateStr },
+    };
+
+    if (excludeLeaveId) {
+      where.id = { [Op.ne]: excludeLeaveId };
+    }
+
+    const candidates = await this.leaveRequestModel.findAll({
+      where,
+      attributes: [
+        'id',
+        'fromDate',
+        'toDate',
+        'status',
+        'isHalfDay',
+        'halfDayType',
+      ],
+      transaction,
+    });
+
+    const actualOverlaps = candidates.filter((existing) => {
+      const existingFromStr = toDateOnlyStr(existing.fromDate);
+      const existingToStr = toDateOnlyStr(existing.toDate);
+      if (!existingFromStr || !existingToStr) return false;
+
+      if (
+        !datesOverlapInclusive(
+          existingFromStr,
+          existingToStr,
+          fromDateStr,
+          toDateStr,
+        )
+      ) {
+        return false;
+      }
+
+      if (
+        existing.isHalfDay &&
+        isHalfDay &&
+        existingFromStr === fromDateStr &&
+        existingToStr === toDateStr &&
+        existing.halfDayType &&
+        halfDayType &&
+        existing.halfDayType !== halfDayType
+      ) {
+        return false;
+      }
+
+      return true;
+    });
+
+    if (actualOverlaps.length > 0) {
+      throw new BadRequestException(
+        'Selected leave dates overlap an existing active leave.',
+      );
+    }
+  }
+
+  private async resolveAndValidateHandoverUsers(
+    handoverEmployees: HandoverEmployeeDto[] | undefined,
+    handoverUserIds: number[] | undefined,
+    companyId: number,
+    applicantEmployeeId: number,
+    currentApplicantUserId: number | null,
+  ): Promise<
+    Array<{
+      userId: number;
+      employeeId: number;
+      employeeCode: string;
+      displayName: string;
+    }>
+  > {
+    if (!handoverEmployees || handoverEmployees.length === 0) {
+      if (handoverUserIds && handoverUserIds.length > 0) {
+        throw new BadRequestException(
+          'Both Employee ID and Employee Name are required for each work handover employee',
+        );
+      }
+      throw new BadRequestException(
+        'Minimum 1 employee is required for work handover',
+      );
+    }
+
+    // Pre-validate required fields and duplicate Employee IDs before querying
+    const inputEmployeeIds = new Set<number>();
+    const inputEmployeeCodes = new Set<string>();
+    const lookupOr: any[] = [];
+
+    for (const item of handoverEmployees) {
+      const hasCode = Boolean(item?.employeeCode && item.employeeCode.trim());
+      const hasNumericId =
+        item?.employeeId !== undefined &&
+        item?.employeeId !== null &&
+        !isNaN(Number(item.employeeId));
+      const hasName = Boolean(item?.employeeName && item.employeeName.trim());
+
+      if ((!hasCode && !hasNumericId) || !hasName) {
+        throw new BadRequestException(
+          'Both Employee ID and Employee Name are required for each work handover employee',
+        );
+      }
+
+      if (hasCode) {
+        const normCode = item.employeeCode!.trim().toLowerCase();
+        if (inputEmployeeCodes.has(normCode)) {
+          throw new BadRequestException(
+            'Duplicate work handover employees are not allowed',
+          );
+        }
+        inputEmployeeCodes.add(normCode);
+        lookupOr.push({
+          employeeCode: { [Op.iLike]: item.employeeCode!.trim() },
+        });
+      }
+
+      if (hasNumericId) {
+        const numId = Number(item.employeeId);
+        if (inputEmployeeIds.has(numId)) {
+          throw new BadRequestException(
+            'Duplicate work handover employees are not allowed',
+          );
+        }
+        inputEmployeeIds.add(numId);
+        lookupOr.push({ id: numId });
+      }
+    }
+
+    const candidateEmployees = await this.employeeModel.findAll({
+      where: {
+        companyId,
+        [Op.or]: lookupOr,
+      },
+      include: [
+        {
+          model: User,
+          as: 'user',
+          attributes: ['id', 'name', 'email', 'isActive', 'status'],
+          required: false,
+        },
+      ],
+    });
+
+    const inactiveStatuses = new Set<string>([
+      EmployeeStatus.DRAFT,
+      EmployeeStatus.ONBOARDING,
+      EmployeeStatus.TERMINATED,
+      EmployeeStatus.RESIGNED,
+    ]);
+
+    const resolvedHandoverUsers: Array<{
+      userId: number;
+      employeeId: number;
+      employeeCode: string;
+      displayName: string;
+    }> = [];
+    const seenEmployeeIds = new Set<number>();
+    const seenEmployeeCodes = new Set<string>();
+    const seenUserIds = new Set<number>();
+
+    for (const item of handoverEmployees) {
+      const trimmedCode = item.employeeCode?.trim() || null;
+      const numericEmpId =
+        item.employeeId !== undefined && item.employeeId !== null
+          ? Number(item.employeeId)
+          : null;
+      const trimmedName = item.employeeName.trim();
+
+      const matched = candidateEmployees.find((emp) => {
+        if (emp.companyId !== undefined && emp.companyId !== companyId) {
+          return false;
+        }
+        const codeMatches = trimmedCode
+          ? (emp.employeeCode || '').trim().toLowerCase() ===
+            trimmedCode.toLowerCase()
+          : true;
+        const idMatches =
+          numericEmpId !== null ? emp.id === numericEmpId : true;
+        return codeMatches && idMatches;
+      });
+
+      if (!matched) {
+        throw new BadRequestException(
+          `Work handover employee (${trimmedCode || numericEmpId}) was not found in this company`,
+        );
+      }
+
+      if (inactiveStatuses.has(matched.status)) {
+        throw new BadRequestException(
+          `Work handover employee ${matched.employeeCode || matched.id} is not active`,
+        );
+      }
+
+      if (matched.user) {
+        const uStatus = (matched.user.status || '').toLowerCase();
+        if (
+          matched.user.isActive === false ||
+          uStatus === 'inactive' ||
+          uStatus === 'suspended'
+        ) {
+          throw new BadRequestException(
+            `Work handover employee ${matched.employeeCode || matched.id} user account is inactive`,
+          );
+        }
+      }
+
+      const uId = matched.userId || matched.user?.id || null;
+      if (!uId) {
+        throw new BadRequestException(
+          `Selected handover employee ${getEmployeeFullName(matched)} (${matched.employeeCode}) does not have an active user account`,
+        );
+      }
+
+      if (
+        item.userId !== undefined &&
+        item.userId !== null &&
+        Number(item.userId) !== uId
+      ) {
+        throw new BadRequestException(
+          `Work handover employee ${matched.employeeCode || matched.id} user mapping mismatch`,
+        );
+      }
+
+      // Strict check: both Employee ID and Employee Name must match the SAME employee record
+      if (!doesEmployeeNameMatch(matched, trimmedName)) {
+        throw new BadRequestException(
+          `Work handover Employee ID (${matched.employeeCode || matched.id}) and Employee Name ("${trimmedName}") do not belong to the same employee`,
+        );
+      }
+
+      // Self-selection check
+      if (
+        matched.id === applicantEmployeeId ||
+        (currentApplicantUserId && uId === currentApplicantUserId)
+      ) {
+        throw new BadRequestException(
+          'You cannot assign yourself for work handover',
+        );
+      }
+
+      // Duplicate check by Employee ID (and Employee Code / User ID)
+      const normMatchedCode = (matched.employeeCode || '').trim().toLowerCase();
+      if (
+        seenEmployeeIds.has(matched.id) ||
+        (normMatchedCode && seenEmployeeCodes.has(normMatchedCode)) ||
+        seenUserIds.has(uId)
+      ) {
+        throw new BadRequestException(
+          'Duplicate work handover employees are not allowed',
+        );
+      }
+
+      seenEmployeeIds.add(matched.id);
+      if (normMatchedCode) seenEmployeeCodes.add(normMatchedCode);
+      seenUserIds.add(uId);
+
+      const displayName =
+        getEmployeeFullName(matched) ||
+        matched.user?.name ||
+        `Employee #${matched.id}`;
+      resolvedHandoverUsers.push({
+        userId: uId,
+        employeeId: matched.id,
+        employeeCode: matched.employeeCode || `EMP-${matched.id}`,
+        displayName,
+      });
+    }
+
+    if (resolvedHandoverUsers.length === 0) {
+      throw new BadRequestException(
+        'Selected work handover employees are invalid or inactive',
+      );
+    }
+
+    return resolvedHandoverUsers;
+  }
+
   async applyLeave(
     employeeId: number,
     companyId: number,
@@ -339,6 +704,26 @@ export class LeaveRequestsService {
     file?: Express.Multer.File,
     actor?: any,
   ): Promise<LeaveRequest> {
+    // 1. Required fields
+    if (!employeeId) {
+      throw new BadRequestException('Employee profile is required');
+    }
+    if (!dto?.leaveTypeId) {
+      throw new BadRequestException('Leave type is required');
+    }
+    if (!dto?.fromDate || !dto?.toDate) {
+      throw new BadRequestException('From date and To date are required');
+    }
+    if (
+      (!dto?.handoverEmployees || dto.handoverEmployees.length === 0) &&
+      (!dto?.handoverUserIds || dto.handoverUserIds.length === 0)
+    ) {
+      throw new BadRequestException(
+        'Minimum 1 employee is required for work handover',
+      );
+    }
+
+    // 2. Employee & Leave Type validation
     const employee = await this.employeeModel.findOne({
       where: { id: employeeId, companyId },
       include: [{ model: Shift, required: false }],
@@ -363,9 +748,9 @@ export class LeaveRequestsService {
       throw new NotFoundException('Leave type not found or inactive');
 
     if (employee.joiningDate && leaveType.minimumServiceDays > 0) {
-      const msDiff =
-        new Date().getTime() - new Date(employee.joiningDate).getTime();
-      const serviceDays = Math.floor(msDiff / (1000 * 3600 * 24));
+      const joiningDateStr = toDateOnlyStr(employee.joiningDate);
+      const todayStr = getTodayDateStr();
+      const serviceDays = diffCalendarDays(todayStr, joiningDateStr);
       if (serviceDays < leaveType.minimumServiceDays) {
         throw new BadRequestException(
           `Minimum service days of ${leaveType.minimumServiceDays} not met. Current: ${serviceDays}`,
@@ -388,107 +773,31 @@ export class LeaveRequestsService {
       );
     }
 
-    if (!dto.handoverUserIds || dto.handoverUserIds.length === 0) {
-      throw new BadRequestException(
-        'Minimum 1 employee is required for work handover',
-      );
-    }
+    // 3. Date validation (timezone-safe calendar dates)
+    const fromParsed = parseCalendarDate(dto.fromDate, 'fromDate');
+    const toParsed = parseCalendarDate(dto.toDate, 'toDate');
+    const reqFromDateStr = fromParsed.dateStr;
+    const reqToDateStr = toParsed.dateStr;
 
-    const currentApplicantUserId = actor?.userId || employee.userId;
-    for (const hId of dto.handoverUserIds) {
-      if (hId === currentApplicantUserId || hId === employeeId) {
-        throw new BadRequestException(
-          'You cannot assign yourself for work handover',
-        );
-      }
-    }
-
-    const candidateEmployees = await this.employeeModel.findAll({
-      where: {
-        companyId,
-        [Op.or]: [
-          { userId: { [Op.in]: dto.handoverUserIds } },
-          { id: { [Op.in]: dto.handoverUserIds } },
-        ],
-        status: {
-          [Op.notIn]: [
-            EmployeeStatus.TERMINATED,
-            EmployeeStatus.RESIGNED,
-            EmployeeStatus.DRAFT,
-          ],
-        },
-      },
-      include: [
-        {
-          model: User,
-          as: 'user',
-          attributes: ['id', 'isActive', 'status'],
-          required: false,
-        },
-      ],
-    });
-
-    const validHandoverUserIds: number[] = [];
-    for (const hId of dto.handoverUserIds) {
-      const matched = candidateEmployees.find(
-        (e) => e.userId === hId || e.id === hId,
-      );
-      if (matched) {
-        const uId = matched.userId || matched.user?.id || matched.id;
-        if (uId && !validHandoverUserIds.includes(uId)) {
-          validHandoverUserIds.push(uId);
-        }
-      } else {
-        const directUser = await this.userModel.findOne({
-          where: {
-            id: hId,
-            [Op.or]: [{ clientId: companyId }, { lastCompanyId: companyId }],
-            isActive: true,
-          },
-        });
-        if (directUser && !validHandoverUserIds.includes(directUser.id)) {
-          validHandoverUserIds.push(directUser.id);
-        }
-      }
-    }
-
-    if (validHandoverUserIds.length === 0) {
-      throw new BadRequestException(
-        'Selected work handover employees are invalid or inactive',
-      );
-    }
-
-    const policy = await this.hrPolicyModel.findOne({ where: { companyId } });
-    if (!policy) throw new NotFoundException('HR Policy not configured');
-
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const reqFromDate = new Date(dto.fromDate);
-    reqFromDate.setHours(0, 0, 0, 0);
-    const reqToDate = new Date(dto.toDate);
-    reqToDate.setHours(0, 0, 0, 0);
-
-    const reqFromDateStr = dto.fromDate.split('T')[0];
-    const reqToDateStr = dto.toDate.split('T')[0];
-
-    if (reqFromDate.getFullYear() !== reqToDate.getFullYear()) {
-      throw new BadRequestException(
-        'Leave request cannot span across different years. Please apply separately.',
-      );
+    if (reqFromDateStr > reqToDateStr) {
+      throw new BadRequestException('From date cannot be after To date');
     }
 
     if (dto.isHalfDay && reqFromDateStr !== reqToDateStr) {
       throw new BadRequestException('Half day leave must be for a single day');
     }
 
-    if (reqFromDate < today) {
+    const policy = await this.hrPolicyModel.findOne({ where: { companyId } });
+    if (!policy) throw new NotFoundException('HR Policy not configured');
+
+    const todayStr = getTodayDateStr();
+    if (reqFromDateStr < todayStr) {
       if (!policy.allowBackdatedLeave) {
         throw new BadRequestException(
           'Backdated leave applications are not allowed',
         );
       }
-      const msDiff = today.getTime() - reqFromDate.getTime();
-      const backdatedDays = Math.floor(msDiff / (1000 * 3600 * 24));
+      const backdatedDays = diffCalendarDays(todayStr, reqFromDateStr);
       if (
         policy.maxBackdatedDays > 0 &&
         backdatedDays > policy.maxBackdatedDays
@@ -499,6 +808,14 @@ export class LeaveRequestsService {
       }
     }
 
+    // 4. Cross-year validation (based on actual calendar years)
+    if (fromParsed.year !== toParsed.year) {
+      throw new BadRequestException(
+        'Leave cannot span multiple calendar years. Please submit separate requests for each year.',
+      );
+    }
+
+    // 5a. Calculate actual leave days
     let weeklyOffDays = [0, 6];
     if (employee.shift && Array.isArray(employee.shift.weeklyOffDays)) {
       weeklyOffDays = employee.shift.weeklyOffDays;
@@ -508,8 +825,8 @@ export class LeaveRequestsService {
 
     const totalDays =
       await this.leaveCalculationService.calculateActualLeaveDays({
-        fromDate: dto.fromDate,
-        toDate: dto.toDate,
+        fromDate: reqFromDateStr,
+        toDate: reqToDateStr,
         companyId,
         employeeId,
         isHalfDay: dto.isHalfDay || false,
@@ -521,17 +838,7 @@ export class LeaveRequestsService {
       );
     }
 
-    let filePath = null;
-    if (file) {
-      const relativeDir = `tenants/${companyId}/employees/${employeeId}/leaves`;
-      const uniqueFilename = `${crypto.randomUUID()}${path.extname(file.originalname)}`;
-      filePath = await this.storageService.uploadFile(
-        file,
-        relativeDir,
-        uniqueFilename,
-      );
-    }
-
+    let filePath: string | null = null;
     const t = await this.leaveRequestModel.sequelize.transaction();
     try {
       // Lock employee record to serialize concurrent applications for the same employee
@@ -542,43 +849,8 @@ export class LeaveRequestsService {
         attributes: ['id'],
       });
 
-      const overlappingRequests = await this.leaveRequestModel.findAll({
-        where: {
-          employeeId,
-          companyId,
-          status: {
-            [Op.in]: [LeaveRequestStatus.PENDING, LeaveRequestStatus.APPROVED],
-          },
-          fromDate: { [Op.lte]: reqToDateStr },
-          toDate: { [Op.gte]: reqFromDateStr },
-        },
-        transaction: t,
-      });
-
-      const actualOverlaps = overlappingRequests.filter((existing) => {
-        // existing.fromDate is typically returned as YYYY-MM-DD string by Sequelize for DATEONLY
-        const existingFromDateStr =
-          typeof existing.fromDate === 'string'
-            ? existing.fromDate
-            : new Date(existing.fromDate).toISOString().split('T')[0];
-
-        if (
-          existing.isHalfDay &&
-          dto.isHalfDay &&
-          existingFromDateStr === reqFromDateStr
-        ) {
-          if (existing.halfDayType !== dto.halfDayType) return false;
-        }
-        return true;
-      });
-
-      if (actualOverlaps.length > 0) {
-        throw new BadRequestException(
-          'Leave request overlaps with an existing pending or approved leave',
-        );
-      }
-
-      const year = new Date(dto.fromDate).getFullYear();
+      // 5b. Leave balance validation
+      const year = fromParsed.year;
       let balance = await this.employeeLeaveBalanceModel.findOne({
         where: { employeeId, leaveTypeId: leaveType.id, year },
         transaction: t,
@@ -619,38 +891,27 @@ export class LeaveRequestsService {
         );
       }
 
-      const leaveRequest = await this.leaveRequestModel.create(
-        {
-          companyId,
-          employeeId,
-          leaveTypeId: leaveType.id,
-          fromDate: new Date(dto.fromDate),
-          toDate: new Date(dto.toDate),
-          totalDays,
-          isHalfDay: dto.isHalfDay || false,
-          halfDayType: dto.halfDayType || null,
-          reason: dto.reason || null,
-          status: leaveType.requiresApproval
-            ? LeaveRequestStatus.PENDING
-            : LeaveRequestStatus.APPROVED,
-          attachmentPath: filePath,
-          mimeType: file?.mimetype || null,
-          fileSize: file?.size || null,
-          currentApprovalLevel: 1,
-          finalApprovalLevel: 1, // Single manager approval by default for now
-        } as any,
-        { transaction: t },
-      );
+      // 6. Overlap validation (active leave statuses only, timezone-safe)
+      await this.assertNoOverlappingActiveLeave({
+        employeeId,
+        companyId,
+        fromDateStr: reqFromDateStr,
+        toDateStr: reqToDateStr,
+        isHalfDay: dto.isHalfDay || false,
+        halfDayType: dto.halfDayType || null,
+        transaction: t,
+      });
 
-      await this.leaveRequestHandoverUserModel.bulkCreate(
-        validHandoverUserIds.map((uId) => ({
-          leaveRequestId: leaveRequest.id,
-          userId: uId,
-          assignedBy: actor?.userId || null,
-          assignedAt: new Date(),
-        })),
-        { transaction: t },
+      // 7. Work Handover validation (strict Employee ID + Employee Name match)
+      const currentApplicantUserId = actor?.userId || employee.userId || null;
+      const resolvedHandoverUsers = await this.resolveAndValidateHandoverUsers(
+        dto.handoverEmployees,
+        dto.handoverUserIds,
+        companyId,
+        employeeId,
+        currentApplicantUserId,
       );
+      const validHandoverUserIds = resolvedHandoverUsers.map((h) => h.userId);
 
       if (leaveType.requiresApproval) {
         let approverId = employee.managerId;
@@ -658,25 +919,62 @@ export class LeaveRequestsService {
           approverId = await this.getFallbackEmployeeIdForAdmin(companyId);
         }
 
-        if (approverId) {
-          await this.leaveApprovalStepModel.create(
-            {
-              leaveRequestId: leaveRequest.id,
-              approverId: approverId,
-              level: 1,
-              status: ApprovalStepStatus.PENDING,
-            },
-            { transaction: t },
-          );
-        } else {
+        if (!approverId) {
           throw new BadRequestException(
             'No manager or admin found to approve this leave request.',
           );
         }
       }
 
+      // 8. Save Leave (upload attachment only after all validations succeed)
+      if (file) {
+        const relativeDir = `tenants/${companyId}/employees/${employeeId}/leaves`;
+        const uniqueFilename = `${crypto.randomUUID()}${path.extname(file.originalname)}`;
+        filePath = await this.storageService.uploadFile(
+          file,
+          relativeDir,
+          uniqueFilename,
+        );
+      }
+
+      const leaveRequest = await this.leaveRequestModel.create(
+        {
+          companyId,
+          employeeId,
+          leaveTypeId: leaveType.id,
+          fromDate: reqFromDateStr as any,
+          toDate: reqToDateStr as any,
+          totalDays,
+          isHalfDay: dto.isHalfDay || false,
+          halfDayType: dto.halfDayType || null,
+          reason: dto.reason || null,
+          status: leaveType.requiresApproval
+            ? LeaveRequestStatus.PENDING_HANDOVER
+            : LeaveRequestStatus.APPROVED,
+          attachmentPath: filePath,
+          mimeType: file?.mimetype || null,
+          fileSize: file?.size || null,
+          currentApprovalLevel: 1,
+          finalApprovalLevel: 1, // Single HR/manager approval after all handover approvals
+        } as any,
+        { transaction: t },
+      );
+
+      const now = new Date();
+      await this.leaveRequestHandoverUserModel.bulkCreate(
+        resolvedHandoverUsers.map((hu) => ({
+          leaveRequestId: leaveRequest.id,
+          userId: hu.userId,
+          employeeId: hu.employeeId,
+          status: HandoverApprovalStatus.PENDING,
+          assignedBy: actor?.userId || null,
+          assignedAt: now,
+        })),
+        { transaction: t },
+      );
+
       // Deduct from balance
-      if (leaveRequest.status === LeaveRequestStatus.PENDING) {
+      if (leaveRequest.status !== LeaveRequestStatus.APPROVED) {
         const newPending = Number(balance.pendingDays) + totalDays;
         await balance.update(
           {
@@ -685,7 +983,7 @@ export class LeaveRequestsService {
           },
           { transaction: t },
         );
-      } else if (leaveRequest.status === LeaveRequestStatus.APPROVED) {
+      } else {
         const newUsed = Number(balance.usedDays) + totalDays;
         await balance.update(
           {
@@ -701,57 +999,43 @@ export class LeaveRequestsService {
           leaveRequestId: leaveRequest.id,
           action: LeaveAction.CREATED,
           performedBy: actor?.userId || null,
-          remarks: 'Leave request submitted',
+          remarks: 'Leave Applied',
         },
         { transaction: t },
       );
 
-      await t.commit();
-
-      try {
-        const recipients = await this.getLeaveApprovalRecipients(
-          companyId,
-          employee.managerId,
-        );
-        const fromDateStr = toDateOnlyStr(dto.fromDate);
-        const toDateStr = toDateOnlyStr(dto.toDate);
-        await this.notificationsService.createNotification({
-          recipients,
-          type: NotificationType.HR,
-          referenceType: 'leave_applied',
-          referenceId: leaveRequest.id,
-          title: '📄 New Leave Request',
-          payload: {
-            message: `New leave request submitted by ${employee.firstName} ${employee.lastName} (${leaveType.name}) from ${fromDateStr} to ${toDateStr}. Reason: ${dto.reason || 'None'}`,
-            url: '/attendance/leave-approvals',
-          },
-          category: 'LEAVE',
-        });
-      } catch (notifErr) {
-        console.error(
-          '[LeaveRequestsService] Failed to send leave request notification:',
-          notifErr,
+      if (resolvedHandoverUsers.length > 0) {
+        await this.leaveApprovalLogModel.bulkCreate(
+          resolvedHandoverUsers.map((hu) => ({
+            leaveRequestId: leaveRequest.id,
+            action: LeaveAction.HANDOVER_REQUESTED,
+            performedBy: actor?.userId || null,
+            remarks: `Sent to ${hu.displayName} (${hu.employeeCode})`,
+          })),
+          { transaction: t },
         );
       }
 
+      await t.commit();
+
+      // On Leave Apply: Notify ONLY Work Handover employees (do NOT notify HR yet)
       try {
-        const fromDateStr = toDateOnlyStr(dto.fromDate);
-        const toDateStr = toDateOnlyStr(dto.toDate);
         const applicantFullName =
           `${employee.firstName} ${employee.lastName}`.trim();
         await this.notificationsService.createNotification({
           recipients: validHandoverUserIds,
           type: NotificationType.HR,
-          referenceType: 'leave_handover',
+          referenceType: 'leave_handover_request',
           referenceId: leaveRequest.id,
-          title: '🤝 Work Handover Assignment',
+          title: '🤝 Work Handover Approval Request',
           payload: {
-            message: `${applicantFullName} has assigned you as work handover for leave from ${fromDateStr} to ${toDateStr}.`,
-            url: `/my-leaves?requestId=${leaveRequest.id}`,
+            message: `${applicantFullName} (${leaveType.name}) has requested your work handover approval for leave from ${reqFromDateStr} to ${reqToDateStr}.`,
+            url: `/my-leaves?tab=HANDOVER&requestId=${leaveRequest.id}`,
             entityType: 'LEAVE_REQUEST',
           },
           category: 'LEAVE',
           companyId,
+          skipAdminCopy: true,
         });
       } catch (handoverNotifErr) {
         console.error(
@@ -882,5 +1166,52 @@ export class LeaveRequestsService {
 
   async getManagerSummaryStats(companyId: number | null): Promise<any> {
     return this.queryService.getManagerSummaryStats(companyId);
+  }
+
+  async getHandoverRequests(
+    companyId: number,
+    actor: any,
+    query: GetHandoverRequestsFilterDto,
+  ): Promise<any> {
+    return this.queryService.getHandoverRequests(companyId, actor, query);
+  }
+
+  async getLeaveTimeline(
+    id: number,
+    companyId: number,
+    actor: any,
+  ): Promise<any> {
+    return this.queryService.getLeaveTimeline(id, companyId, actor);
+  }
+
+  async handoverApprove(
+    requestId: number,
+    companyId: number,
+    actor: any,
+    dto: HandoverApproveDto,
+  ): Promise<{ message: string; status: string; forwardedToHr: boolean }> {
+    return this.workflowService.handoverApprove(
+      requestId,
+      companyId,
+      actor,
+      dto,
+      (compId, managerId) =>
+        this.getLeaveApprovalRecipients(compId, managerId),
+      (compId) => this.getFallbackEmployeeIdForAdmin(compId),
+    );
+  }
+
+  async handoverReject(
+    requestId: number,
+    companyId: number,
+    actor: any,
+    dto: HandoverRejectDto,
+  ): Promise<{ message: string }> {
+    return this.workflowService.handoverReject(
+      requestId,
+      companyId,
+      actor,
+      dto,
+    );
   }
 }

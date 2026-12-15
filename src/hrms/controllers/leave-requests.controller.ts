@@ -27,6 +27,9 @@ import {
   CancelApprovedLeaveDto,
   GetLeaveRequestsFilterDto,
   GetPaginatedLeaveRequestsDto,
+  HandoverApproveDto,
+  HandoverRejectDto,
+  GetHandoverRequestsFilterDto,
 } from '../dto/leave-requests.dto';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { extname } from 'path';
@@ -41,6 +44,8 @@ export class LeaveRequestsController {
     const permissionsArray = Array.from(userPermissions);
     return {
       userId: req.user.userId || req.user.sub || null,
+      employeeId: req.user.employeeId || null,
+      name: req.user.name || req.user.email || null,
       clientId: req.user.clientId || null,
       ipAddress: req.ip,
       userAgent: req.headers['user-agent'],
@@ -145,6 +150,23 @@ export class LeaveRequestsController {
     );
   }
 
+  @Get('handover-requests')
+  @RequirePermission('leave:create')
+  async getHandoverRequests(
+    @Query() query: GetHandoverRequestsFilterDto,
+    @Request() req,
+  ) {
+    const companyId = req.user.companyId;
+    if (!companyId)
+      throw new BadRequestException('Company context is required');
+    const actor = this.getActor(req);
+    return this.leaveRequestsService.getHandoverRequests(
+      companyId,
+      actor,
+      query,
+    );
+  }
+
   @Get('dashboard/summary')
   @RequirePermission('leave:create')
   async getDashboardSummary(@Request() req) {
@@ -234,6 +256,44 @@ export class LeaveRequestsController {
     if (!companyId)
       throw new BadRequestException('Company context is required');
     return this.leaveRequestsService.getLeaveRequestById(id, companyId);
+  }
+
+  @Get(':id/timeline')
+  @RequirePermission('leave:create')
+  getLeaveTimeline(@Param('id', ParseIntPipe) id: number, @Request() req) {
+    const companyId = req.user.companyId;
+    if (!companyId)
+      throw new BadRequestException('Company context is required');
+    const actor = this.getActor(req);
+    return this.leaveRequestsService.getLeaveTimeline(id, companyId, actor);
+  }
+
+  @Put(':id/handover-approve')
+  @RequirePermission('leave:create')
+  async handoverApprove(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: HandoverApproveDto,
+    @Request() req,
+  ) {
+    const companyId = req.user.companyId;
+    if (!companyId)
+      throw new BadRequestException('Company context is required');
+    const actor = this.getActor(req);
+    return this.leaveRequestsService.handoverApprove(id, companyId, actor, dto);
+  }
+
+  @Put(':id/handover-reject')
+  @RequirePermission('leave:create')
+  async handoverReject(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: HandoverRejectDto,
+    @Request() req,
+  ) {
+    const companyId = req.user.companyId;
+    if (!companyId)
+      throw new BadRequestException('Company context is required');
+    const actor = this.getActor(req);
+    return this.leaveRequestsService.handoverReject(id, companyId, actor, dto);
   }
 
   @Put(':id/approve')

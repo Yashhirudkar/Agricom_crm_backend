@@ -8,9 +8,39 @@ import {
   IsDateString,
   IsArray,
   ArrayMinSize,
+  ArrayUnique,
   IsInt,
+  ValidateNested,
 } from 'class-validator';
-import { Type, Transform } from 'class-transformer';
+import { Type, Transform, plainToInstance } from 'class-transformer';
+
+export class HandoverEmployeeDto {
+  @IsOptional()
+  @Transform(({ value }) =>
+    value !== undefined && value !== null && value !== ''
+      ? Number(value)
+      : undefined,
+  )
+  @IsInt()
+  employeeId?: number;
+
+  @IsOptional()
+  @IsString()
+  employeeCode?: string;
+
+  @IsString()
+  @IsNotEmpty({ message: 'Work handover Employee Name is required' })
+  employeeName: string;
+
+  @IsOptional()
+  @Transform(({ value }) =>
+    value !== undefined && value !== null && value !== ''
+      ? Number(value)
+      : undefined,
+  )
+  @IsInt()
+  userId?: number;
+}
 
 export class ApplyLeaveDto {
   @Transform(({ value }) => Number(value))
@@ -42,6 +72,7 @@ export class ApplyLeaveDto {
   @IsOptional()
   reason?: string;
 
+  @IsOptional()
   @Transform(({ value }) => {
     if (!value) return [];
     if (Array.isArray(value)) return value.map(Number).filter((n) => !isNaN(n));
@@ -62,11 +93,87 @@ export class ApplyLeaveDto {
     return isNaN(num) ? [] : [num];
   })
   @IsArray()
+  @ArrayUnique({
+    message: 'Duplicate work handover employees are not allowed',
+  })
+  @IsInt({ each: true })
+  handoverUserIds?: number[];
+
+  @IsOptional()
+  @Transform(({ value }) => {
+    if (!value) return undefined;
+    let rawArray = value;
+    if (typeof value === 'string') {
+      try {
+        rawArray = JSON.parse(value);
+      } catch {
+        return undefined;
+      }
+    }
+    if (!Array.isArray(rawArray)) return undefined;
+    return plainToInstance(HandoverEmployeeDto, rawArray);
+  })
+  @IsArray()
   @ArrayMinSize(1, {
     message: 'Minimum 1 employee is required for work handover',
   })
-  @IsInt({ each: true })
-  handoverUserIds: number[];
+  @ValidateNested({ each: true })
+  @Type(() => HandoverEmployeeDto)
+  handoverEmployees?: HandoverEmployeeDto[];
+}
+
+export class HandoverApproveDto {
+  @IsString()
+  @IsOptional()
+  remarks?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Type(() => Number)
+  employeeId?: number;
+
+  @IsOptional()
+  @IsString()
+  employeeCode?: string;
+
+  @IsOptional()
+  @IsString()
+  employeeName?: string;
+}
+
+export class HandoverRejectDto {
+  @IsString()
+  @IsNotEmpty({ message: 'Rejection reason is mandatory' })
+  reason: string;
+
+  @IsOptional()
+  @IsInt()
+  @Type(() => Number)
+  employeeId?: number;
+
+  @IsOptional()
+  @IsString()
+  employeeCode?: string;
+
+  @IsOptional()
+  @IsString()
+  employeeName?: string;
+}
+
+export class GetHandoverRequestsFilterDto {
+  @IsEnum(['PENDING', 'HISTORY', 'ALL'])
+  @IsOptional()
+  tab?: 'PENDING' | 'HISTORY' | 'ALL';
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  page?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  limit?: number;
 }
 
 export class ApproveLeaveDto {
@@ -115,6 +222,8 @@ export class GetLeaveRequestsFilterDto {
 
   @IsEnum([
     'PENDING',
+    'PENDING_HANDOVER',
+    'PENDING_HR_APPROVAL',
     'APPROVED',
     'REJECTED',
     'CANCELLED',

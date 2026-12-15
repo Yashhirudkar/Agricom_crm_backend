@@ -23,6 +23,8 @@ import { User } from '../../users/models/user.model';
 import { LeaveRequestHandoverUser } from './leave-request-handover-user.model';
 export enum LeaveRequestStatus {
   PENDING = 'PENDING',
+  PENDING_HANDOVER = 'PENDING_HANDOVER',
+  PENDING_HR_APPROVAL = 'PENDING_HR_APPROVAL',
   APPROVED = 'APPROVED',
   REJECTED = 'REJECTED',
   CANCELLED = 'CANCELLED',
@@ -107,6 +109,8 @@ export class LeaveRequest extends Model<LeaveRequest> {
   @Column({
     type: DataType.ENUM(
       'PENDING',
+      'PENDING_HANDOVER',
+      'PENDING_HR_APPROVAL',
       'APPROVED',
       'REJECTED',
       'CANCELLED',

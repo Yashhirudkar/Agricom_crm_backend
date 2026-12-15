@@ -9,6 +9,7 @@ import { LeaveBalanceHistory } from '../hrms/models/leave-balance-history.model'
 import { LeaveRequest } from '../hrms/models/leave-request.model';
 import { LeaveApprovalStep } from '../hrms/models/leave-approval-step.model';
 import { LeaveApprovalLog } from '../hrms/models/leave-approval-log.model';
+import { LeaveRequestHandoverUser } from '../hrms/models/leave-request-handover-user.model';
 
 export const syncHrms = async () => {
   console.log('--- Syncing HRMS Models ---');
@@ -23,5 +24,6 @@ export const syncHrms = async () => {
   await LeaveRequest.sync({ alter: true });
   await LeaveApprovalStep.sync({ alter: true });
   await LeaveApprovalLog.sync({ alter: true });
+  await LeaveRequestHandoverUser.sync({ alter: true });
   console.log('--- HRMS Models Synced successfully ---');
 };

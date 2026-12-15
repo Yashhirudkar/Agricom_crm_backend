@@ -30,6 +30,7 @@ import {
   calculatePurchaseAllocation,
   AllocationSummaryResult,
 } from '../utils/purchase-allocation.util';
+import { formatQuantityThreeDecimals } from '../../sales-contracts/utils/shipment-distribution.util';
 
 @Injectable()
 export class PurchaseContractQueryService {
@@ -356,12 +357,14 @@ export class PurchaseContractQueryService {
     json.allocationSummary = allocationSummary;
     const scItems = pc.salesContract?.items || [];
     const scShipments = pc.salesContract?.shipments || [];
-    json.qtyPerCount =
+    const rawQtyPerCount =
       Number(
         scItems.find((it: any) => Number(it.qtyPerCount) > 0)?.qtyPerCount,
       ) ||
       Number(scShipments.find((s: any) => Number(s.quantity) > 0)?.quantity) ||
       0;
+    json.qtyPerCount =
+      rawQtyPerCount > 0 ? formatQuantityThreeDecimals(rawQtyPerCount) : 0;
 
     if (json.salesContract?.shipments) {
       json.salesContract.shipments.sort(

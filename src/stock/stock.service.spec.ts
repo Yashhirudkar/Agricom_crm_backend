@@ -874,5 +874,46 @@ describe('StockService', () => {
       expect(result.availableStock).toBe(500);
       expect(result.requiredStock).toBe(120);
     });
+
+    it('queries only existing columns on PurchaseContract and SalesContractShipment', async () => {
+      mockShipmentModel.findByPk.mockResolvedValue({
+        id: 9,
+        quantity: 22,
+        origin: 'India',
+        salesContract: {
+          originCountry: 'India',
+          items: [{ productId: 1, product: { name: 'Mustard' } }],
+        },
+      });
+      mockPurchaseContractModel.findAll.mockResolvedValue([
+        {
+          id: 1,
+          contractNumber: 'PC-1',
+          status: 'ACTIVE',
+          loadingCountry: 'India',
+          items: [{ id: 1, product: { name: 'Mustard' }, quantity: 100 }],
+        },
+      ]);
+      mockShipmentModel.findAll.mockResolvedValue([]);
+
+      await service.validateShipmentStock({ id: 9 } as any, 1);
+
+      const pcQuery = mockPurchaseContractModel.findAll.mock.calls[0][0];
+      expect(pcQuery.attributes).not.toContain('ratePerMt');
+      expect(pcQuery.attributes).not.toContain('cropYear');
+      expect(pcQuery.attributes).not.toContain('packingType');
+      expect(pcQuery.attributes).not.toContain('incoterm');
+      expect(pcQuery.attributes).toEqual(
+        expect.arrayContaining(['packing', 'productQuality']),
+      );
+
+      const shipmentFindByPkQuery = mockShipmentModel.findByPk.mock.calls[0][1];
+      expect(shipmentFindByPkQuery.attributes).not.toContain('portOfLoading');
+      expect(shipmentFindByPkQuery.attributes).not.toContain('originCountry');
+
+      const shipmentFindAllQuery = mockShipmentModel.findAll.mock.calls[0][0];
+      expect(shipmentFindAllQuery.attributes).not.toContain('portOfLoading');
+      expect(shipmentFindAllQuery.attributes).not.toContain('originCountry');
+    });
   });
 });

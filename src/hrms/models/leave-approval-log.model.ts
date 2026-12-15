@@ -17,6 +17,11 @@ import { User } from '../../users/models/user.model';
 
 export enum LeaveAction {
   CREATED = 'CREATED',
+  HANDOVER_REQUESTED = 'HANDOVER_REQUESTED',
+  HANDOVER_APPROVED = 'HANDOVER_APPROVED',
+  HANDOVER_REJECTED = 'HANDOVER_REJECTED',
+  HANDOVER_REMINDER_SENT = 'HANDOVER_REMINDER_SENT',
+  FORWARDED_TO_HR = 'FORWARDED_TO_HR',
   APPROVED = 'APPROVED',
   REJECTED = 'REJECTED',
   CANCELLED = 'CANCELLED',
@@ -47,6 +52,11 @@ export class LeaveApprovalLog extends Model<LeaveApprovalLog> {
   @Column({
     type: DataType.ENUM(
       'CREATED',
+      'HANDOVER_REQUESTED',
+      'HANDOVER_APPROVED',
+      'HANDOVER_REJECTED',
+      'HANDOVER_REMINDER_SENT',
+      'FORWARDED_TO_HR',
       'APPROVED',
       'REJECTED',
       'CANCELLED',

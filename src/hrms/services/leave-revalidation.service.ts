@@ -13,6 +13,10 @@ import {
 } from '../models/leave-approval-log.model';
 import { Company } from '../../companies/models/company.model';
 import { LeaveCalculationService } from './leave-calculation.service';
+import {
+  toDateOnlyStr,
+  getYearFromDateOnly,
+} from '../utils/leave-date.util';
 
 export interface HolidayChangedEvent {
   action: 'CREATED' | 'UPDATED' | 'DELETED';
@@ -22,18 +26,6 @@ export interface HolidayChangedEvent {
   triggeredBy: number | null;
   holidayId?: number;
   holidayTitle?: string;
-}
-
-/** Safely convert a Sequelize DATEONLY value to "YYYY-MM-DD" string */
-function toDateOnlyStr(value: Date | string | any): string {
-  if (!value) return '';
-  if (typeof value === 'string') return value.split('T')[0];
-  return new Date(value).toISOString().split('T')[0];
-}
-
-/** Extract year from a Sequelize DATEONLY column safely */
-function getYearFromDateOnly(value: Date | string | any): number {
-  return parseInt(toDateOnlyStr(value).substring(0, 4), 10);
 }
 
 @Injectable()
@@ -113,7 +105,12 @@ export class LeaveRevalidationService {
       where: {
         companyId: { [Op.in]: targetCompanyIds },
         status: {
-          [Op.in]: [LeaveRequestStatus.PENDING, LeaveRequestStatus.APPROVED],
+          [Op.in]: [
+            LeaveRequestStatus.PENDING,
+            LeaveRequestStatus.PENDING_HANDOVER,
+            LeaveRequestStatus.PENDING_HR_APPROVAL,
+            LeaveRequestStatus.APPROVED,
+          ],
         },
         fromDate: { [Op.lte]: maxAffectedDate },
         toDate: {
@@ -196,9 +193,14 @@ export class LeaveRevalidationService {
         return { status: 'SKIPPED', message: 'Leave request not found' };
       }
 
-      // Only revalidate PENDING or APPROVED
+      // Only revalidate PENDING, PENDING_HANDOVER, PENDING_HR_APPROVAL or APPROVED
+      const isPendingStage =
+        leaveRequest.status === LeaveRequestStatus.PENDING ||
+        leaveRequest.status === LeaveRequestStatus.PENDING_HANDOVER ||
+        leaveRequest.status === LeaveRequestStatus.PENDING_HR_APPROVAL;
+
       if (
-        leaveRequest.status !== LeaveRequestStatus.PENDING &&
+        !isPendingStage &&
         leaveRequest.status !== LeaveRequestStatus.APPROVED
       ) {
         await t.rollback();
@@ -271,7 +273,7 @@ export class LeaveRevalidationService {
             },
             { transaction: t },
           );
-        } else if (leaveRequest.status === LeaveRequestStatus.PENDING) {
+        } else if (isPendingStage) {
           const newPending = Number(balance.pendingDays) + difference;
           const newRemaining = Number(balance.remainingDays) - difference;
 

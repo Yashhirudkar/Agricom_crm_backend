@@ -49,7 +49,12 @@ export class LeaveReconciliationService {
 
     const where: any = {
       status: {
-        [Op.in]: [LeaveRequestStatus.PENDING, LeaveRequestStatus.APPROVED],
+        [Op.in]: [
+          LeaveRequestStatus.PENDING,
+          LeaveRequestStatus.PENDING_HANDOVER,
+          LeaveRequestStatus.PENDING_HR_APPROVAL,
+          LeaveRequestStatus.APPROVED,
+        ],
       },
       toDate: { [Op.gte]: todayStr },
     };

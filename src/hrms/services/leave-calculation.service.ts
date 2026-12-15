@@ -11,6 +11,7 @@ import { Employee } from '../models/employee.model';
 import { CompanyHrPolicy } from '../../companies/models/company-hr-policy.model';
 import { Company } from '../../companies/models/company.model';
 import { Shift } from '../../attendance/models/shift.model';
+import { parseCalendarDate } from '../utils/leave-date.util';
 
 export interface CalculateActualLeaveDaysParams {
   fromDate: string;
@@ -23,12 +24,8 @@ export interface CalculateActualLeaveDaysParams {
 
 /** Safely parse YYYY-MM-DD string or Date into local noon Date object to prevent timezone shifts */
 function parseToNoonDate(dateVal: string | Date): Date {
-  const str =
-    typeof dateVal === 'string'
-      ? dateVal.split('T')[0]
-      : new Date(dateVal).toISOString().split('T')[0];
-  const [y, m, d] = str.split('-').map(Number);
-  return new Date(y, m - 1, d, 12, 0, 0);
+  const { year, month, day } = parseCalendarDate(dateVal);
+  return new Date(year, month - 1, day, 12, 0, 0);
 }
 
 /** Format noon Date object back to YYYY-MM-DD */

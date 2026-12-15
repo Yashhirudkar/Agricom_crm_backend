@@ -39,17 +39,34 @@ export function fromMilliUnits(millis: number): number {
   return Math.trunc(millis) / MILLI_SCALE;
 }
 
+function formatMilliQty(
+  value: number | string | null | undefined,
+  trimTrailingThirdZero: boolean,
+): string {
+  const millis = toMilliUnits(value);
+  const whole = Math.floor(millis / MILLI_SCALE);
+  const frac3 = String(millis % MILLI_SCALE).padStart(3, '0');
+  const frac =
+    trimTrailingThirdZero && frac3.endsWith('0') ? frac3.slice(0, 2) : frac3;
+  return `${whole}.${frac}`;
+}
+
 /**
  * Formats an MT quantity to 2 decimals when the 3rd decimal is zero, or 3 decimals otherwise.
  */
 export function formatQuantityMt(
   value: number | string | null | undefined,
 ): string {
-  const millis = toMilliUnits(value);
-  const whole = Math.floor(millis / MILLI_SCALE);
-  const frac3 = String(millis % MILLI_SCALE).padStart(3, '0');
-  const frac = frac3.endsWith('0') ? frac3.slice(0, 2) : frac3;
-  return `${whole}.${frac}`;
+  return formatMilliQty(value, true);
+}
+
+/**
+ * Formats an MT quantity strictly to 3 decimal places without trimming trailing zeros.
+ */
+export function formatQuantityThreeDecimals(
+  value: number | string | null | undefined,
+): string {
+  return formatMilliQty(value, false);
 }
 
 /**

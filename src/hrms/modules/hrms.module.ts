@@ -52,6 +52,7 @@ import { LeaveRequestsQueryService } from '../services/leave-requests-query.serv
 import { LeaveCalculationService } from '../services/leave-calculation.service';
 import { LeaveRevalidationService } from '../services/leave-revalidation.service';
 import { LeaveReconciliationService } from '../services/leave-reconciliation.service';
+import { LeaveHandoverReminderService } from '../services/leave-handover-reminder.service';
 import { LeaveRequestsController } from '../controllers/leave-requests.controller';
 
 import { AttendanceRecord } from '../../attendance/models/attendance-record.model';
@@ -108,6 +109,7 @@ import { Shift } from '../../attendance/models/shift.model';
     LeaveCalculationService,
     LeaveRevalidationService,
     LeaveReconciliationService,
+    LeaveHandoverReminderService,
   ],
   controllers: [
     DepartmentsController,
@@ -134,6 +136,7 @@ import { Shift } from '../../attendance/models/shift.model';
     LeaveCalculationService,
     LeaveRevalidationService,
     LeaveReconciliationService,
+    LeaveHandoverReminderService,
   ],
 })
 export class HrmsModule {}
