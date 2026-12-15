@@ -31,6 +31,7 @@ import {
   isBusinessReferenceSearch,
   resolveBusinessTransactionId,
 } from '../../system/utils/business-reference-query.util';
+import { resolveSellerExporterRef } from '../../common/utils/seller-exporter-ref.util';
 
 @Injectable()
 export class PackingListsService {
@@ -1785,7 +1786,10 @@ export class PackingListsService {
         typeof this.contractModel?.findByPk === 'function'
       ) {
         plLineageContract = await this.contractModel
-          .findByPk(resolvedSalesContractId, txFindOpts)
+          .findByPk(resolvedSalesContractId, {
+            include: [{ model: Partner, as: 'seller', required: false }],
+            ...txFindOpts,
+          })
           .catch(() => null);
       }
       const plLineageMeta =
@@ -1839,6 +1843,25 @@ export class PackingListsService {
           : {}),
       };
 
+      const resolvedPlSellerName =
+        (plLineageContract as any)?.seller?.entityName ||
+        (plLineageShipments[0] as any)?.salesContract?.seller?.entityName ||
+        dto.sellerDetails?.name ||
+        null;
+      const mappedPlSellerRef = resolveSellerExporterRef(resolvedPlSellerName);
+      const resolvedPlExporterRef =
+        mappedPlSellerRef?.exporterRef ||
+        dto.exporterRef ||
+        'I.E.C. NO.0307027422';
+      const resolvedPlSellerDetails = dto.sellerDetails
+        ? {
+            ...dto.sellerDetails,
+            ...(mappedPlSellerRef
+              ? { taxId: mappedPlSellerRef.exporterRef }
+              : {}),
+          }
+        : null;
+
       // Overwrite existing Packing List cleanly if overwrite=true
       if (existingTargetToOverwrite) {
         await this.assertPackingListUnlockedByInvoice(
@@ -1865,6 +1888,7 @@ export class PackingListsService {
                 new Date().toISOString().split('T')[0],
               status: dto.status || targetRecord.status || 'Draft',
               exporterRef:
+                mappedPlSellerRef?.exporterRef ||
                 dto.exporterRef ||
                 targetRecord.exporterRef ||
                 'I.E.C. NO.0307027422',
@@ -1877,7 +1901,8 @@ export class PackingListsService {
               otherRef: dto.otherRef ?? targetRecord.otherRef,
               buyerOrderNo: dto.buyerOrderNo ?? targetRecord.buyerOrderNo,
               buyerOrderDate: dto.buyerOrderDate ?? targetRecord.buyerOrderDate,
-              sellerDetails: dto.sellerDetails ?? targetRecord.sellerDetails,
+              sellerDetails:
+                resolvedPlSellerDetails ?? targetRecord.sellerDetails,
               consigneeDetails:
                 dto.consigneeDetails ?? targetRecord.consigneeDetails,
               notifyPartyDetails:
@@ -2003,13 +2028,13 @@ export class PackingListsService {
           packingListDate:
             dto.packingListDate || new Date().toISOString().split('T')[0],
           status: dto.status || 'Draft',
-          exporterRef: dto.exporterRef || 'I.E.C. NO.0307027422',
+          exporterRef: resolvedPlExporterRef,
           sellerOrderNo: dto.sellerOrderNo || resolvedContractNumber || null,
           sellerOrderDate: dto.sellerOrderDate || null,
           otherRef: dto.otherRef || null,
           buyerOrderNo: resolvedPlBuyerOrderNo,
           buyerOrderDate: dto.buyerOrderDate || null,
-          sellerDetails: dto.sellerDetails || null,
+          sellerDetails: resolvedPlSellerDetails,
           consigneeDetails: dto.consigneeDetails || null,
           notifyPartyDetails: dto.notifyPartyDetails || null,
           buyerOtherThanConsignee: dto.buyerOtherThanConsignee || null,
@@ -2230,6 +2255,7 @@ export class PackingListsService {
     }
 
     const patch: UpdatePackingListDto = {
+      exporterRef: refreshedInit.exporterRef,
       sellerDetails: refreshedInit.sellerDetails,
       consigneeDetails: refreshedInit.consigneeDetails,
       notifyPartyDetails: refreshedInit.notifyPartyDetails,
@@ -2457,6 +2483,12 @@ export class PackingListsService {
         required: false,
         include: [
           {
+            model: Partner,
+            as: 'seller',
+            attributes: ['id', 'entityName'],
+            required: false,
+          },
+          {
             model: BusinessTransaction,
             as: 'businessTransaction',
             attributes: ['id', 'businessReference'],
@@ -2476,6 +2508,12 @@ export class PackingListsService {
         ],
         required: false,
         include: [
+          {
+            model: Partner,
+            as: 'seller',
+            attributes: ['id', 'entityName'],
+            required: false,
+          },
           {
             model: BusinessTransaction,
             as: 'businessTransaction',
@@ -2605,8 +2643,18 @@ export class PackingListsService {
         targets.shipmentIds.map((sid) => lockMap.get(sid)).find(Boolean) ||
         null;
 
+      const sellerNameForPlList =
+        plain.salesContract?.seller?.entityName ||
+        plain.sellerDetails?.name ||
+        null;
+      const mappedSellerRefForPlList =
+        resolveSellerExporterRef(sellerNameForPlList);
+
       return {
         ...plain,
+        ...(mappedSellerRefForPlList
+          ? { exporterRef: mappedSellerRefForPlList.exporterRef }
+          : {}),
         businessReference: businessRef,
         enquiryId:
           plain.metadata?.enquiryId ||
@@ -2944,6 +2992,17 @@ export class PackingListsService {
 
     attachField('businessReference', businessRef);
 
+    const sellerNameForPlOne =
+      plain.salesContract?.seller?.entityName ||
+      fallbackContract?.seller?.entityName ||
+      mappedShipments[0]?.salesContract?.seller?.entityName ||
+      plain.sellerDetails?.name ||
+      null;
+    const mappedSellerRefForPlOne = resolveSellerExporterRef(sellerNameForPlOne);
+    if (mappedSellerRefForPlOne) {
+      attachField('exporterRef', mappedSellerRefForPlOne.exporterRef);
+    }
+
     const resolvedCodeForFindOne =
       plain.salesContract?.exportCommercialCode ||
       fallbackContract?.exportCommercialCode ||
@@ -3177,8 +3236,19 @@ export class PackingListsService {
       ...columnPatch
     } = dto as any;
 
+    const sellerNameForPlUpdate =
+      (packingList as any).salesContract?.seller?.entityName ||
+      dto.sellerDetails?.name ||
+      packingList.sellerDetails?.name ||
+      null;
+    const mappedSellerRefForPlUpdate =
+      resolveSellerExporterRef(sellerNameForPlUpdate);
+
     await packingList.update({
       ...columnPatch,
+      ...(mappedSellerRefForPlUpdate
+        ? { exporterRef: mappedSellerRefForPlUpdate.exporterRef }
+        : {}),
       ...(isGrouped
         ? {}
         : dtoShipmentId !== undefined

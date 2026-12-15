@@ -149,13 +149,12 @@ export class ExportInvoicesController {
   async previewNextNumber(
     @Query('contractNumber') contractNumber: string,
     @Query('manualSequence') manualSequence: string,
-    @Query('exportCommercialCode') exportCommercialCode: string,
     @Req() req: any,
   ) {
     const companyId = req.user?.companyId || req.activeCompanyId || null;
     return this.service.previewNextNumber(
       companyId,
-      exportCommercialCode || contractNumber,
+      contractNumber,
       manualSequence,
     );
   }

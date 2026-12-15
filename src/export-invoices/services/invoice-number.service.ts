@@ -44,12 +44,23 @@ export class InvoiceNumberService implements IInvoiceNumberGenerator {
   ) {}
 
   /**
+   * Extracts the numeric portion of the Seller Order No. (Sales Contract Number).
+   * e.g., "VA.2512627" -> "2512627", "AA.12627" -> "12627", "00125" -> "00125"
+   */
+  public extractNumericContractNumber(contractNumber?: string | null): string {
+    const raw = String(contractNumber || '').trim();
+    if (!raw) return 'SC000000';
+    const digitsOnly = raw.replace(/\D+/g, '');
+    if (digitsOnly) return digitsOnly;
+    return raw.replace(/\s+/g, '');
+  }
+
+  /**
    * Cleans contract number for clean invoice code concatenation.
-   * e.g., "SC-250001" or "SC250001"
+   * e.g., "VA.2512627" -> "2512627", "SC-250001" -> "250001"
    */
   private sanitizeContractNumber(contractNumber: string): string {
-    if (!contractNumber) return 'SC000000';
-    return contractNumber.trim().replace(/\s+/g, '');
+    return this.extractNumericContractNumber(contractNumber);
   }
 
   /**

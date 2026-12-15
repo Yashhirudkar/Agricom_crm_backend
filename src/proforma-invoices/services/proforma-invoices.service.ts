@@ -35,6 +35,7 @@ import {
   calculateAdvanceAmounts,
   parseAdvancePaymentTerm,
 } from '../utils/advance-payment.util';
+import { resolveSellerExporterRef } from '../../common/utils/seller-exporter-ref.util';
 
 export const PROFORMA_INVOICE_STATUSES = [
   'Draft',
@@ -241,13 +242,19 @@ export class ProformaInvoicesService {
         .join(', ') ||
       '';
 
+    const mappedSellerRef = resolveSellerExporterRef(
+      sellerPartner?.entityName || contract.sellerCompanyName,
+    );
     const iecNumber =
+      mappedSellerRef?.iecNumber ||
       sellerPartner?.taxId ||
       company?.registrationNumber ||
       company?.taxNumber ||
       '0307027422';
     const gstNumber = company?.taxNumber || sellerPartner?.taxId || '';
-    const exporterRef = iecNumber ? `I.E.C. NO.${iecNumber}` : 'I.E.C. NO.0307027422';
+    const exporterRef =
+      mappedSellerRef?.exporterRef ||
+      (iecNumber ? `I.E.C. NO.${iecNumber}` : 'I.E.C. NO.0307027422');
 
     const sellerDetails = {
       name:
@@ -567,6 +574,14 @@ export class ProformaInvoicesService {
       });
     }
 
+    const mappedSellerForRegen = resolveSellerExporterRef(
+      nextPayload.sellerDetails?.name || mapped.sellerDetails?.name,
+    );
+    if (mappedSellerForRegen) {
+      nextPayload.exporterRef = mappedSellerForRegen.exporterRef;
+      nextPayload.iecNumber = mappedSellerForRegen.iecNumber;
+    }
+
     return nextPayload;
   }
 
@@ -803,12 +818,36 @@ export class ProformaInvoicesService {
           as: 'salesContract',
           attributes: ['id', 'contractNumber', 'advancePercentage'],
           required: false,
+          include: [
+            {
+              model: Partner,
+              as: 'seller',
+              attributes: ['id', 'entityName'],
+              required: false,
+            },
+          ],
         },
       ],
       limit,
       offset,
       order: [['createdAt', 'DESC']],
     });
+
+    for (const row of rows as any[]) {
+      const sellerName =
+        row?.salesContract?.seller?.entityName ||
+        row?.sellerDetails?.name ||
+        null;
+      const mapped = resolveSellerExporterRef(sellerName);
+      if (mapped) {
+        if (typeof row.setDataValue === 'function') {
+          row.setDataValue('exporterRef', mapped.exporterRef);
+          row.setDataValue('iecNumber', mapped.iecNumber);
+        }
+        row.exporterRef = mapped.exporterRef;
+        row.iecNumber = mapped.iecNumber;
+      }
+    }
 
     return {
       data: rows,
@@ -835,11 +874,32 @@ export class ProformaInvoicesService {
           as: 'salesContract',
           attributes: ['id', 'contractNumber', 'advancePercentage'],
           required: false,
+          include: [
+            {
+              model: Partner,
+              as: 'seller',
+              attributes: ['id', 'entityName'],
+              required: false,
+            },
+          ],
         },
       ],
     });
     if (!pi) {
       throw new NotFoundException(`Proforma Invoice #${id} not found`);
+    }
+    const sellerNameForOne =
+      (pi as any)?.salesContract?.seller?.entityName ||
+      pi?.sellerDetails?.name ||
+      null;
+    const mappedForOne = resolveSellerExporterRef(sellerNameForOne);
+    if (mappedForOne) {
+      if (typeof (pi as any).setDataValue === 'function') {
+        (pi as any).setDataValue('exporterRef', mappedForOne.exporterRef);
+        (pi as any).setDataValue('iecNumber', mappedForOne.iecNumber);
+      }
+      (pi as any).exporterRef = mappedForOne.exporterRef;
+      (pi as any).iecNumber = mappedForOne.iecNumber;
     }
     return pi;
   }
@@ -989,9 +1049,23 @@ export class ProformaInvoicesService {
           ? dto.countryOfFinalDestination
           : pi.destination;
 
+    const sellerNameForUpdate =
+      dto.sellerDetails?.name ||
+      (pi as any)?.salesContract?.seller?.entityName ||
+      pi.sellerDetails?.name ||
+      null;
+    const mappedForUpdate = resolveSellerExporterRef(sellerNameForUpdate);
+
     await pi.update({
       ...(dto.piDate !== undefined ? { piDate: dto.piDate } : {}),
-      ...(dto.exporterRef !== undefined ? { exporterRef: dto.exporterRef } : {}),
+      ...(mappedForUpdate
+        ? {
+            exporterRef: mappedForUpdate.exporterRef,
+            iecNumber: mappedForUpdate.iecNumber,
+          }
+        : dto.exporterRef !== undefined
+          ? { exporterRef: dto.exporterRef }
+          : {}),
       ...(dto.contractNumber !== undefined
         ? { contractNumber: dto.contractNumber }
         : {}),

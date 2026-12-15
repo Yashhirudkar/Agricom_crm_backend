@@ -249,4 +249,50 @@ describe('ProformaInvoicesService Edit & Regenerate', () => {
     const updatedPayload = existingPi.update.mock.calls[0][0];
     expect(updatedPayload.remarks).toBe('CUSTOM PI REMARK');
   });
+
+  it('sets ABBCA7540G for AGRICOM IMPEX PRIVATE LIMITED and 0307027422 for AGRICOM IMPEX on PI sync', async () => {
+    const existingPi: any = {
+      id: 12,
+      companyId: 1,
+      salesContractId: 31,
+      piNumber: 'PI-2752627',
+      status: 'Draft',
+      contractNumber: 'EA.2752627',
+      exporterRef: 'I.E.C. NO.0307027422',
+      iecNumber: '0307027422',
+      sellerDetails: { name: 'AGRICOM IMPEX' },
+      goodsItems: [],
+      metadata: { manualOverrides: { exporterRef: true } },
+      update: jest.fn().mockResolvedValue(true),
+    };
+
+    const latestContract: any = {
+      id: 31,
+      companyId: 1,
+      contractNumber: 'EA.2752627',
+      totalQuantity: 100,
+      totalAmount: 50000,
+      currencyCode: 'USD',
+      advancePercentage: 20,
+      seller: { entityName: 'AGRICOM IMPEX PRIVATE LIMITED' },
+      buyer: { entityName: 'BUYER' },
+      paymentTerm: { name: '20% ADVANCE' },
+      shipmentType: { name: 'CIF' },
+      items: [],
+      shipments: [],
+    };
+
+    const { service, piModel } = createMocks(existingPi, latestContract);
+    piModel.findOne
+      .mockResolvedValueOnce(existingPi)
+      .mockResolvedValueOnce(existingPi)
+      .mockResolvedValueOnce(existingPi);
+
+    await service.regenerate(12, { companyId: 1, id: 7 });
+
+    expect(existingPi.update).toHaveBeenCalledTimes(1);
+    const updatedPayload = existingPi.update.mock.calls[0][0];
+    expect(updatedPayload.exporterRef).toBe('I.E.C. NO.ABBCA7540G');
+    expect(updatedPayload.iecNumber).toBe('ABBCA7540G');
+  });
 });

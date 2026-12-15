@@ -36,6 +36,7 @@ import {
   isBusinessReferenceSearch,
   resolveBusinessTransactionId,
 } from '../../system/utils/business-reference-query.util';
+import { resolveSellerExporterRef } from '../../common/utils/seller-exporter-ref.util';
 
 function getBagWeightKg(item: any): number {
   const specificationWeight = Number(item?.bagSpecification?.size);
@@ -85,9 +86,25 @@ export class ExportInvoicesService {
   ) {}
 
   /**
-   * Resolves the 5-digit suffix code used in Export Invoice Numbers (EXP-{SEQ}-{CODE}).
-   * Uses the Sales Contract's independent exportCommercialCode when present so non-numeric
-   * contract numbers (e.g. AA.12627) stay solely on Seller Order No.
+   * Resolves the numeric Seller Order No. suffix used in Export Invoice Numbers
+   * (EXP-{SEQ}-{NumericSellerOrderNumber}).
+   * Example: "VA.2512627" -> "2512627".
+   * Never uses exportCommercialCode for Export Invoice numbers.
+   */
+  public resolveSellerOrderInvoiceCode(
+    contractNumber?: string | null,
+    fallbackContractNumber?: string | null,
+  ): string {
+    const raw = String(contractNumber || fallbackContractNumber || '').trim();
+    if (!raw) return 'SC000000';
+    const digitsOnly = raw.replace(/\D+/g, '');
+    if (digitsOnly) return digitsOnly;
+    return raw.replace(/\s+/g, '');
+  }
+
+  /**
+   * Retained for Packing Lists compatibility; Export Invoices must use
+   * resolveSellerOrderInvoiceCode instead.
    */
   public resolveExportCommercialCode(
     contract?: {
@@ -527,6 +544,11 @@ export class ExportInvoicesService {
     // Seller: Sales Contract Seller
     const sellerPartner = contract.seller;
     const company = shipment.company || contract.company;
+    const mappedSellerRef = resolveSellerExporterRef(sellerPartner?.entityName);
+    const resolvedExporterRef =
+      mappedSellerRef?.exporterRef ||
+      sellerPartner?.taxId ||
+      'I.E.C. NO.0307027422';
     const sellerDetails = {
       name:
         sellerPartner?.entityName ||
@@ -543,7 +565,11 @@ export class ExportInvoicesService {
                   .join(', ')
               : '202, 2ND FLOOR,\nAMALTAS APPT, RAJNAGAR,\nNAGPUR, MAHARASHTRA 440013\nMAHARASHTRA , INDIA')),
       country: sellerPartner?.country || company?.country || contract.originCountry || 'INDIA',
-      taxId: sellerPartner?.taxId || company?.taxNumber || 'I.E.C. NO.0307027422',
+      taxId:
+        mappedSellerRef?.exporterRef ||
+        sellerPartner?.taxId ||
+        company?.taxNumber ||
+        'I.E.C. NO.0307027422',
       contactEmail: sellerPartner?.contactEmail || company?.email || '',
       phone: company?.phone || '',
     };
@@ -688,10 +714,10 @@ export class ExportInvoicesService {
 
     // 7. Preview next invoice number (shared numbering helper)
     const companyId = shipment.companyId || contract.companyId || (user?.companyId ?? null);
-    const exportCommercialCode = this.resolveExportCommercialCode(contract);
+    const sellerOrderCode = this.resolveSellerOrderInvoiceCode(contract.contractNumber);
     const nextNumberInfo = await this.previewNextNumber(
       companyId,
-      exportCommercialCode,
+      sellerOrderCode,
     );
 
     // 8. Signature & stamp defaults
@@ -714,11 +740,10 @@ export class ExportInvoicesService {
       invoiceNumber: nextNumberInfo.invoiceNumber,
       sequenceNumber: nextNumberInfo.sequenceNumber,
       isManualFirstSequence: nextNumberInfo.isManualFirstSequence,
-      exportCommercialCode,
       invoiceDate: today,
       status: 'Draft',
       businessReference: businessRef,
-      exporterRef: 'I.E.C. NO.0307027422',
+      exporterRef: resolvedExporterRef,
       sellerOrderNo: contract.contractNumber,
       sellerOrderDate: contract.contractDate
         ? String(contract.contractDate).split('T')[0]
@@ -1853,6 +1878,11 @@ export class ExportInvoicesService {
     // 3. Parties Mapping (from single Sales Contract)
     const sellerPartner = contract.seller;
     const company = primaryShipment.company || contract.company;
+    const mappedSellerRef = resolveSellerExporterRef(sellerPartner?.entityName);
+    const resolvedExporterRef =
+      mappedSellerRef?.exporterRef ||
+      sellerPartner?.taxId ||
+      'I.E.C. NO.0307027422';
     const sellerDetails = {
       name:
         sellerPartner?.entityName ||
@@ -1881,6 +1911,7 @@ export class ExportInvoicesService {
         contract.originCountry ||
         'INDIA',
       taxId:
+        mappedSellerRef?.exporterRef ||
         sellerPartner?.taxId ||
         company?.taxNumber ||
         'I.E.C. NO.0307027422',
@@ -2255,10 +2286,12 @@ export class ExportInvoicesService {
       primaryShipment.companyId ||
       contract.companyId ||
       (user?.companyId ?? null);
-    const exportCommercialCode = this.resolveExportCommercialCode(contract);
+    const sellerOrderCode = this.resolveSellerOrderInvoiceCode(
+      contract.contractNumber,
+    );
     const nextNumberInfo = await this.previewNextNumber(
       companyId,
-      exportCommercialCode,
+      sellerOrderCode,
     );
     const signatures =
       await this.signatureProvider.getSignaturesForCompany(companyId);
@@ -2296,11 +2329,10 @@ export class ExportInvoicesService {
       invoiceNumber: nextNumberInfo.invoiceNumber,
       sequenceNumber: nextNumberInfo.sequenceNumber,
       isManualFirstSequence: nextNumberInfo.isManualFirstSequence,
-      exportCommercialCode,
       invoiceDate: today,
       status: 'Draft',
       businessReference: businessRef,
-      exporterRef: 'I.E.C. NO.0307027422',
+      exporterRef: resolvedExporterRef,
       sellerOrderNo: contract.contractNumber,
       sellerOrderDate: contract.contractDate
         ? String(contract.contractDate).split('T')[0]
@@ -2405,23 +2437,19 @@ export class ExportInvoicesService {
     let bankDetails = dto.bankDetails;
     let bankKey = dto.bankDetails?.key || dto.bankKey || null;
 
-    // Contract number & independent commercial code resolution for invoice numbering
+    // Contract number resolution for invoice numbering (Seller Order No. numeric portion)
     let contractNumber = dto.sellerOrderNo;
-    let contractExportCommercialCode: string | null = null;
     let resolvedCountryOfOrigin = String(dto.countryOfOrigin || '').trim();
     if (
       dto.salesContractId &&
       typeof this.contractModel?.findByPk === 'function'
     ) {
       const sc = await this.contractModel.findByPk(dto.salesContractId, {
-        attributes: ['id', 'contractNumber', 'exportCommercialCode', 'originCountry'],
+        attributes: ['id', 'contractNumber', 'originCountry'],
         include: [{ model: SalesContractItem, as: 'items', attributes: ['id', 'origin'] }],
       });
       if (sc) {
         if (!contractNumber) contractNumber = sc.contractNumber;
-        if (sc.exportCommercialCode) {
-          contractExportCommercialCode = sc.exportCommercialCode;
-        }
         if (!resolvedCountryOfOrigin) {
           resolvedCountryOfOrigin = this.resolveItemOrigins(sc);
         }
@@ -2755,13 +2783,6 @@ export class ExportInvoicesService {
               if (!resolvedContractNumber && loadedContract?.contractNumber) {
                 resolvedContractNumber = loadedContract.contractNumber;
               }
-              if (
-                !contractExportCommercialCode &&
-                loadedContract?.exportCommercialCode
-              ) {
-                contractExportCommercialCode =
-                  loadedContract.exportCommercialCode;
-              }
               if (resolvedStuffingIds.length === 0) {
                 resolvedStuffingIds = Array.from(
                   new Set(
@@ -2809,7 +2830,6 @@ export class ExportInvoicesService {
 
       if (
         (!businessRef ||
-          !contractExportCommercialCode ||
           !resolvedSalesContractId ||
           !resolvedContractNumber) &&
         effectivePrimaryShipmentId
@@ -2839,13 +2859,6 @@ export class ExportInvoicesService {
           ) {
             resolvedContractNumber = (sh as any).salesContract.contractNumber;
           }
-          if (
-            !contractExportCommercialCode &&
-            (sh as any)?.salesContract?.exportCommercialCode
-          ) {
-            contractExportCommercialCode = (sh as any).salesContract
-              .exportCommercialCode;
-          }
         } catch (e) {
           this.logger.warn(
             `Could not resolve businessReference for shipment #${effectivePrimaryShipmentId}: ${e.message}`,
@@ -2854,7 +2867,6 @@ export class ExportInvoicesService {
       }
       if (
         (!businessRef ||
-          !contractExportCommercialCode ||
           !resolvedContractNumber) &&
         resolvedSalesContractId
       ) {
@@ -2873,9 +2885,6 @@ export class ExportInvoicesService {
           }
           if (!resolvedContractNumber && sc?.contractNumber) {
             resolvedContractNumber = sc.contractNumber;
-          }
-          if (!contractExportCommercialCode && sc?.exportCommercialCode) {
-            contractExportCommercialCode = sc.exportCommercialCode;
           }
         } catch (e) {
           this.logger.warn(
@@ -2920,7 +2929,10 @@ export class ExportInvoicesService {
       if (!lineageContract && resolvedSalesContractId && typeof this.contractModel?.findByPk === 'function') {
         lineageContract = await Promise.resolve(
           this.contractModel.findByPk(resolvedSalesContractId, {
-            include: [{ model: Enquiry, as: 'enquiry', required: false }],
+            include: [
+              { model: Enquiry, as: 'enquiry', required: false },
+              { model: Partner, as: 'seller', required: false },
+            ],
             ...txFindOpts,
           }),
         ).catch(() => null);
@@ -2944,13 +2956,10 @@ export class ExportInvoicesService {
               : null);
 
       // Allocate invoice number & sequence AFTER lock and duplicate/eligibility checks pass
-      const resolvedInvoiceCode = this.resolveExportCommercialCode(
-        {
-          exportCommercialCode: contractExportCommercialCode,
-          contractNumber: resolvedContractNumber,
-        },
-        resolvedContractNumber,
-      );
+      const sellerOrderSource =
+        dto.sellerOrderNo || resolvedContractNumber || contractNumber;
+      const resolvedInvoiceCode =
+        this.resolveSellerOrderInvoiceCode(sellerOrderSource);
       let invoiceNumber = dto.invoiceNumber;
       let sequenceNumber = dto.sequenceNumber || 0;
 
@@ -2964,12 +2973,16 @@ export class ExportInvoicesService {
         invoiceNumber = consumed.invoiceNumber;
         sequenceNumber = consumed.sequenceNumber;
       } else if (dto.sequenceNumber) {
-        await this.invoiceNumberService.consumeNextNumber(
+        const consumed = await this.invoiceNumberService.consumeNextNumber(
           companyId,
           resolvedInvoiceCode,
           dto.sequenceNumber,
           transaction,
         );
+        if (sellerOrderSource) {
+          invoiceNumber = consumed.invoiceNumber;
+          sequenceNumber = consumed.sequenceNumber;
+        }
       }
 
       if (resolvedSalesContractId) {
@@ -2997,6 +3010,23 @@ export class ExportInvoicesService {
         bankKey = bankDetails.key || bankKey;
       }
 
+      const resolvedSellerName =
+        (lineageContract as any)?.seller?.entityName ||
+        (lineageShipments[0] as any)?.salesContract?.seller?.entityName ||
+        dto.sellerDetails?.name ||
+        null;
+      const mappedSellerRef = resolveSellerExporterRef(resolvedSellerName);
+      const resolvedExporterRef =
+        mappedSellerRef?.exporterRef ||
+        dto.exporterRef ||
+        'I.E.C. NO.0307027422';
+      const resolvedSellerDetails = dto.sellerDetails
+        ? {
+            ...dto.sellerDetails,
+            ...(mappedSellerRef ? { taxId: mappedSellerRef.exporterRef } : {}),
+          }
+        : null;
+
       const created = await this.invoiceModel.create(
         {
           companyId,
@@ -3007,13 +3037,13 @@ export class ExportInvoicesService {
           sequenceNumber,
           invoiceDate: dto.invoiceDate || new Date().toISOString().split('T')[0],
           status: dto.status || 'Draft',
-          exporterRef: dto.exporterRef || 'I.E.C. NO.0307027422',
+          exporterRef: resolvedExporterRef,
           sellerOrderNo: dto.sellerOrderNo || resolvedContractNumber || null,
           sellerOrderDate: dto.sellerOrderDate || null,
           otherRef: dto.otherRef || null,
           buyerOrderNo: resolvedBuyerOrderNo,
           buyerOrderDate: dto.buyerOrderDate || null,
-          sellerDetails: dto.sellerDetails || null,
+          sellerDetails: resolvedSellerDetails,
           consigneeDetails: dto.consigneeDetails || null,
           notifyPartyDetails: dto.notifyPartyDetails || null,
           buyerOtherThanConsignee: dto.buyerOtherThanConsignee || null,
@@ -3292,6 +3322,12 @@ export class ExportInvoicesService {
         required: false,
         include: [
           {
+            model: Partner,
+            as: 'seller',
+            attributes: ['id', 'entityName'],
+            required: false,
+          },
+          {
             model: BusinessTransaction,
             as: 'businessTransaction',
             attributes: ['id', 'businessReference'],
@@ -3422,8 +3458,17 @@ export class ExportInvoicesService {
         ? plain.metadata.wagonDetails
         : [];
 
+      const sellerNameForList =
+        plain.salesContract?.seller?.entityName ||
+        plain.sellerDetails?.name ||
+        null;
+      const mappedSellerRefForList = resolveSellerExporterRef(sellerNameForList);
+
       return {
         ...plain,
+        ...(mappedSellerRefForList
+          ? { exporterRef: mappedSellerRefForList.exporterRef }
+          : {}),
         businessReference: businessRef,
         enquiryId: resolvedEnquiryId,
         logisticsId: resolvedLogisticsId,
@@ -3723,16 +3768,16 @@ export class ExportInvoicesService {
     (invoice as any).setDataValue('businessReference', businessRef);
     (invoice as any).businessReference = businessRef;
 
-    const resolvedCodeForFindOne =
-      plain.salesContract?.exportCommercialCode ||
-      fallbackContract?.exportCommercialCode ||
+    const sellerNameForOne =
+      plain.salesContract?.seller?.entityName ||
+      fallbackContract?.seller?.entityName ||
+      mappedShipments[0]?.salesContract?.seller?.entityName ||
+      plain.sellerDetails?.name ||
       null;
-    if (resolvedCodeForFindOne) {
-      (invoice as any).setDataValue(
-        'exportCommercialCode',
-        resolvedCodeForFindOne,
-      );
-      (invoice as any).exportCommercialCode = resolvedCodeForFindOne;
+    const mappedSellerRefForOne = resolveSellerExporterRef(sellerNameForOne);
+    if (mappedSellerRefForOne) {
+      (invoice as any).setDataValue('exporterRef', mappedSellerRefForOne.exporterRef);
+      (invoice as any).exporterRef = mappedSellerRefForOne.exporterRef;
     }
 
     const resolvedEnquiryIdForOne =
@@ -3932,8 +3977,19 @@ export class ExportInvoicesService {
       ...columnPatch
     } = dto as any;
 
+    const sellerNameForUpdate =
+      (invoice as any).salesContract?.seller?.entityName ||
+      dto.sellerDetails?.name ||
+      invoice.sellerDetails?.name ||
+      null;
+    const mappedSellerRefForUpdate =
+      resolveSellerExporterRef(sellerNameForUpdate);
+
     await invoice.update({
       ...columnPatch,
+      ...(mappedSellerRefForUpdate
+        ? { exporterRef: mappedSellerRefForUpdate.exporterRef }
+        : {}),
       ...(isGrouped
         ? {}
         : dtoShipmentId !== undefined
@@ -3965,7 +4021,7 @@ export class ExportInvoicesService {
   ) {
     return this.invoiceNumberService.previewNextNumber(
       companyId,
-      contractNumber || 'SC000000',
+      this.resolveSellerOrderInvoiceCode(contractNumber),
       manualSequence,
     );
   }

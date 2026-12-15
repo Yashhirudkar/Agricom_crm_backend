@@ -50,6 +50,7 @@ import { BagSpecification } from '../masters/bag-specs/models/bag-specification.
 import { StockService } from '../stock/stock.service';
 import { assertCanModifyRecord } from '../rbac/utils/finalization-lock.util';
 import { Attachment } from '../attachments/models/attachment.model';
+import { resolveSellerExporterRef } from '../common/utils/seller-exporter-ref.util';
 import {
   distributeMultiShipmentWeights,
   getMultiExecutionTransportCategory,
@@ -3349,7 +3350,12 @@ export class ShipmentService {
       seller.address ||
       '—';
     const sellerGst = company.taxNumber || seller.taxId || '—';
-    const sellerIec = company.registrationNumber || seller.panNo || '—';
+    const mappedSellerIec = resolveSellerExporterRef(seller.entityName);
+    const sellerIec =
+      mappedSellerIec?.iecNumber ||
+      company.registrationNumber ||
+      seller.panNo ||
+      '—';
     const sellerContact =
       [company.phone, company.email].filter(Boolean).join(' | ') ||
       seller.contactEmail ||
@@ -4702,7 +4708,12 @@ export class ShipmentService {
       seller.address ||
       '—';
     const sellerGst = company.taxNumber || seller.taxId || '—';
-    const sellerIec = company.registrationNumber || seller.panNo || '—';
+    const mappedSellerIec = resolveSellerExporterRef(seller.entityName);
+    const sellerIec =
+      mappedSellerIec?.iecNumber ||
+      company.registrationNumber ||
+      seller.panNo ||
+      '—';
     const sellerContact =
       [company.phone, company.email].filter(Boolean).join(' | ') ||
       seller.contactEmail ||

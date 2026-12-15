@@ -1020,7 +1020,7 @@ describe('ExportInvoicesService - Single vs Combined Group Invoice', () => {
       expect(mockInvoiceNumberService.consumeNextNumber).not.toHaveBeenCalled();
     });
 
-    it('uses independent exportCommercialCode (00125) for EXP-{SEQ}-{CODE} while keeping contractNumber (AA.12627) as sellerOrderNo', async () => {
+    it('extracts numeric Seller Order No. (2512627 from VA.2512627) for EXP-{SEQ}-{SellerOrderNumber} and ignores exportCommercialCode (00142)', async () => {
       const seqState = {
         companyId: 1,
         prefix: 'EXP',
@@ -1050,12 +1050,12 @@ describe('ExportInvoicesService - Single vs Combined Group Invoice', () => {
         mockInvoiceStuffingGroupModel,
       );
 
-      const sh1 = buildShipment(31, 'AA.12627/1/C1/AUG/26', 22, 'TRK-1');
-      const sh2 = buildShipment(32, 'AA.12627/2/C1/AUG/26', 22, 'TRK-2');
-      sh1.salesContract.contractNumber = 'AA.12627';
-      sh1.salesContract.exportCommercialCode = '00125';
-      sh2.salesContract.contractNumber = 'AA.12627';
-      sh2.salesContract.exportCommercialCode = '00125';
+      const sh1 = buildShipment(31, 'VA.2512627/1/C1/AUG/26', 22, 'TRK-1');
+      const sh2 = buildShipment(32, 'VA.2512627/2/C1/AUG/26', 22, 'TRK-2');
+      sh1.salesContract.contractNumber = 'VA.2512627';
+      sh1.salesContract.exportCommercialCode = '00142';
+      sh2.salesContract.contractNumber = 'VA.2512627';
+      sh2.salesContract.exportCommercialCode = '00142';
       sh1.stuffingExecution.id = 131;
       sh2.stuffingExecution.id = 132;
 
@@ -1067,39 +1067,46 @@ describe('ExportInvoicesService - Single vs Combined Group Invoice', () => {
       mockShipmentModel.findAll.mockResolvedValue([sh1, sh2]);
       mockContractModel.findByPk.mockResolvedValue({
         id: 50,
-        contractNumber: 'AA.12627',
-        exportCommercialCode: '00125',
+        contractNumber: 'VA.2512627',
+        exportCommercialCode: '00142',
       });
 
       const singleInit: any = await svcWithRealNum.initFromShipment(31, {
         companyId: 1,
       });
-      expect(singleInit.invoiceNumber).toBe('EXP-031-00125');
-      expect(singleInit.exportCommercialCode).toBe('00125');
-      expect(singleInit.sellerOrderNo).toBe('AA.12627');
+      expect(singleInit.invoiceNumber).toBe('EXP-031-2512627');
+      expect(singleInit.exportCommercialCode).toBeUndefined();
+      expect(singleInit.sellerOrderNo).toBe('VA.2512627');
 
       const multiInit: any = await svcWithRealNum.initFromMultiStuffings(
         '131,132',
         { companyId: 1 },
       );
-      expect(multiInit.invoiceNumber).toBe('EXP-031-00125');
-      expect(multiInit.exportCommercialCode).toBe('00125');
-      expect(multiInit.sellerOrderNo).toBe('AA.12627');
+      expect(multiInit.invoiceNumber).toBe('EXP-031-2512627');
+      expect(multiInit.exportCommercialCode).toBeUndefined();
+      expect(multiInit.sellerOrderNo).toBe('VA.2512627');
 
-      // Direct create omitting invoiceNumber must still format suffix using 00125 while storing sellerOrderNo = AA.12627
+      const previewSeq32: any = await svcWithRealNum.previewNextNumber(
+        1,
+        'VA.2512627',
+        32,
+      );
+      expect(previewSeq32.invoiceNumber).toBe('EXP-032-2512627');
+
+      // Direct create omitting invoiceNumber must format suffix using 2512627 while storing sellerOrderNo = VA.2512627
       const created1: any = await svcWithRealNum.create(
         {
           salesContractId: 50,
           shipmentId: 31,
           stuffingIds: [131],
           shipmentIds: [31],
-          sellerOrderNo: 'AA.12627',
+          sellerOrderNo: 'VA.2512627',
           goodsItems: [],
         } as any,
         { id: 1, companyId: 1 },
       );
-      expect(created1.invoiceNumber).toBe('EXP-031-00125');
-      expect(created1.sellerOrderNo).toBe('AA.12627');
+      expect(created1.invoiceNumber).toBe('EXP-031-2512627');
+      expect(created1.sellerOrderNo).toBe('VA.2512627');
 
       const created2: any = await svcWithRealNum.create(
         {
@@ -1107,13 +1114,62 @@ describe('ExportInvoicesService - Single vs Combined Group Invoice', () => {
           shipmentId: 32,
           stuffingIds: [132],
           shipmentIds: [32],
-          sellerOrderNo: 'AA.12627',
+          sellerOrderNo: 'VA.2512627',
+          sequenceNumber: 32,
+          invoiceNumber: 'EXP-032-00142',
           goodsItems: [],
         } as any,
         { id: 1, companyId: 1 },
       );
-      expect(created2.invoiceNumber).toBe('EXP-032-00125');
-      expect(created2.sellerOrderNo).toBe('AA.12627');
+      expect(created2.invoiceNumber).toBe('EXP-032-2512627');
+      expect(created2.sellerOrderNo).toBe('VA.2512627');
+    });
+
+    it('resolves Exporter Ref strictly from Sales Contract Seller (0307027422 for AGRICOM IMPEX, ABBCA7540G for AGRICOM IMPEX PRIVATE LIMITED)', async () => {
+      const shAgricom = buildShipment(41, 'VA.2512627/1/C1/AUG/26', 22, 'TRK-1');
+      shAgricom.salesContract.seller = {
+        id: 102,
+        entityName: 'AGRICOM IMPEX',
+        country: 'INDIA',
+      };
+      mockShipmentModel.findByPk.mockResolvedValue(shAgricom);
+      const initAgricom: any = await service.initFromShipment(41, {
+        companyId: 1,
+      });
+      expect(initAgricom.exporterRef).toBe('I.E.C. NO.0307027422');
+      expect(initAgricom.sellerDetails.taxId).toBe('I.E.C. NO.0307027422');
+
+      const shPvt = buildShipment(42, 'VA.2512628/1/C1/AUG/26', 22, 'TRK-2');
+      shPvt.salesContract.seller = {
+        id: 103,
+        entityName: 'AGRICOM IMPEX PRIVATE LIMITED',
+        country: 'INDIA',
+      };
+      mockShipmentModel.findByPk.mockResolvedValue(shPvt);
+      const initPvt: any = await service.initFromShipment(42, {
+        companyId: 1,
+      });
+      expect(initPvt.exporterRef).toBe('I.E.C. NO.ABBCA7540G');
+      expect(initPvt.sellerDetails.taxId).toBe('I.E.C. NO.ABBCA7540G');
+
+      // Even if a stale exporterRef from previous seller is sent to create(), enforce Seller's mapped IEC
+      mockContractModel.findByPk.mockResolvedValue({
+        id: 50,
+        contractNumber: 'VA.2512628',
+        seller: { id: 103, entityName: 'AGRICOM IMPEX PRIVATE LIMITED' },
+      });
+      const createdPvt: any = await service.create(
+        {
+          salesContractId: 50,
+          shipmentId: 42,
+          exporterRef: 'I.E.C. NO.0307027422',
+          sellerDetails: { name: 'AGRICOM IMPEX PRIVATE LIMITED' },
+          goodsItems: [],
+        } as any,
+        { id: 1, companyId: 1 },
+      );
+      expect(createdPvt.exporterRef).toBe('I.E.C. NO.ABBCA7540G');
+      expect(createdPvt.sellerDetails.taxId).toBe('I.E.C. NO.ABBCA7540G');
     });
   });
 });
