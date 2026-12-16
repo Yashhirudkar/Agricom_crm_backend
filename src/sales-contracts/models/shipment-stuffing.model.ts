@@ -146,7 +146,7 @@ export class ShipmentStuffing extends Model<ShipmentStuffing> {
 
   @Default(0)
   @AllowNull(true)
-  @Column({ field: 'actual_loading_weight', type: DataType.DECIMAL(12, 2) })
+  @Column({ field: 'actual_loading_weight', type: DataType.DECIMAL(12, 3) })
   declare actualLoadingWeight: number;
 
   @Default(0)
