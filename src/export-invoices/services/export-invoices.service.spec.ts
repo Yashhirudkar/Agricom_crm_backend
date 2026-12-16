@@ -281,6 +281,38 @@ describe('ExportInvoicesService - Single vs Combined Group Invoice', () => {
     });
   });
 
+  it('calculates bag count for MT packing types (1.1 MT) and omits quality specs from road description of goods', async () => {
+    const shipment = buildShipment(22, 'VA.2512627/1/T1/OCT/26', 22, 'KZ-123');
+    shipment.salesContract.originTransportMode = 'road';
+    shipment.salesContract.originCountry = 'Kazakhstan';
+    shipment.salesContract.items[0] = {
+      id: 99,
+      productId: 2,
+      bagTypeId: 11,
+      packingTypeId: 11,
+      unitPrice: 700,
+      marking: '',
+      origin: 'Kazakhstan',
+      quality:
+        '97% CLEAN, 9 % MOISTURE, 3% FM , 5% OIL SEED ADMIXTURE , NO PESTICIDE REPORT',
+      quantity: 88,
+      product: { id: 2, name: 'GOLDEN LINSEED' },
+      bagType: { id: 11, name: 'BIG BAG' },
+      packingType: { id: 11, name: '1.1 MT' },
+      bagSpecification: { id: 11 },
+    };
+    mockShipmentModel.findByPk.mockResolvedValue(shipment);
+
+    const result: any = await service.initFromShipment(22, { companyId: 1 });
+
+    expect(result.goodsItems[0]).toMatchObject({
+      quantity: 22,
+      noAndKindOfPackages: '20 BAGS\nPACKING:\nBIG BAG\nOF 1.1 MT EACH',
+      descriptionOfGoods: '1 TRUCK CONTAIN\nGOLDEN LINSEED Kazakhstan ORIGIN',
+    });
+    expect(result.goodsItems[0].descriptionOfGoods).not.toContain('97% CLEAN');
+  });
+
   it('merges combined identical shipments into one aggregated Goods row with exact Packages and Description formulas', async () => {
     const sh1 = buildShipment(21, '00125/1/C1/AUG/26', 22, '');
     const sh2 = buildShipment(22, '00125/2/C1/AUG/26', 22, '');

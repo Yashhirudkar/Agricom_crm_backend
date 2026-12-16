@@ -191,6 +191,9 @@ describe('ProformaInvoicesService Edit & Regenerate', () => {
     expect(updatedPayload.goodsItems[0].descriptionOfGoods).toContain(
       'BROWN LINSEED',
     );
+    expect(updatedPayload.goodsItems[0].descriptionOfGoods).not.toContain(
+      '97% CLEAN',
+    );
 
     // Manually overridden fields preserved
     expect(updatedPayload.declaration).toBe('MANUAL CUSTOM DECLARATION');
@@ -294,5 +297,67 @@ describe('ProformaInvoicesService Edit & Regenerate', () => {
     const updatedPayload = existingPi.update.mock.calls[0][0];
     expect(updatedPayload.exporterRef).toBe('I.E.C. NO.ABBCA7540G');
     expect(updatedPayload.iecNumber).toBe('ABBCA7540G');
+  });
+
+  it('computes bag count in noAndKindOfPackages for MT packing and omits quality from descriptionOfGoods', async () => {
+    const existingPi: any = {
+      id: 13,
+      companyId: 1,
+      salesContractId: 33,
+      piNumber: 'PI-2512627',
+      status: 'Draft',
+      contractNumber: 'VA.2512627',
+      goodsItems: [],
+      metadata: {},
+      update: jest.fn().mockResolvedValue(true),
+    };
+
+    const latestContract: any = {
+      id: 33,
+      companyId: 1,
+      contractNumber: 'VA.2512627',
+      originCountry: 'Kazakhstan',
+      originTransportMode: 'road',
+      totalQuantity: 88,
+      totalAmount: 61600,
+      currencyCode: 'USD',
+      advancePercentage: 20,
+      seller: { entityName: 'AGRICOM IMPEX' },
+      buyer: { entityName: 'BUYER' },
+      paymentTerm: { name: '20% ADVANCE' },
+      shipmentType: { name: 'CIF' },
+      items: [
+        {
+          id: 1,
+          product: { name: 'GOLDEN LINSEED', hsCode: '' },
+          bagType: { name: 'BIG BAG' },
+          packingType: { name: '1.1 MT' },
+          quantity: 88,
+          unitPrice: 700,
+          amount: 61600,
+          quality:
+            '97% CLEAN, 9 % MOISTURE, 3% FM , 5% OIL SEED ADMIXTURE , NO PESTICIDE REPORT',
+          origin: 'Kazakhstan',
+        },
+      ],
+      shipments: [],
+    };
+
+    const { service, piModel } = createMocks(existingPi, latestContract);
+    piModel.findOne
+      .mockResolvedValueOnce(existingPi)
+      .mockResolvedValueOnce(existingPi)
+      .mockResolvedValueOnce(existingPi);
+
+    await service.regenerate(13, { companyId: 1, id: 7 });
+
+    const updatedPayload = existingPi.update.mock.calls[0][0];
+    expect(updatedPayload.goodsItems[0].noAndKindOfPackages).toBe(
+      '80 BAGS\nPACKING:\nBIG BAG\nOF 1.1 MT EACH',
+    );
+    expect(updatedPayload.goodsItems[0].descriptionOfGoods).toBe(
+      'GOLDEN LINSEED KAZAKHSTAN ORIGIN',
+    );
+    expect(updatedPayload.goodsItems[0].quality).toBe('');
   });
 });

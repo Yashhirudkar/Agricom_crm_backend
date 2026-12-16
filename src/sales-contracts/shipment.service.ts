@@ -52,6 +52,10 @@ import { assertCanModifyRecord } from '../rbac/utils/finalization-lock.util';
 import { Attachment } from '../attachments/models/attachment.model';
 import { resolveSellerExporterRef } from '../common/utils/seller-exporter-ref.util';
 import {
+  calculateBagCount,
+  getBagWeightKg,
+} from '../common/utils/bag-weight.util';
+import {
   distributeMultiShipmentWeights,
   getMultiExecutionTransportCategory,
   parseMultiExecutionShipmentIds,
@@ -3154,6 +3158,7 @@ export class ShipmentService {
                   model: BagSpecification,
                   as: 'bagSpecification',
                   required: false,
+                  include: [{ model: PackingType, as: 'packingType', required: false }],
                 },
               ],
             },
@@ -3287,11 +3292,9 @@ export class ShipmentService {
     const seller = contract.seller || {};
     const company = shipment.company || contract.company || {};
 
-    const bagSizeKg = Number(item.bagSpecification?.size || 0);
+    const bagSizeKg = getBagWeightKg(item);
     const quantityMt = Number(shipment.quantity || 0);
-    const totalBags = bagSizeKg
-      ? Math.round((quantityMt * 1000) / bagSizeKg)
-      : 0;
+    const totalBags = calculateBagCount(quantityMt, bagSizeKg);
 
     let pcLoadingPlace: string | null = null;
     try {
@@ -4428,6 +4431,7 @@ export class ShipmentService {
                   model: BagSpecification,
                   as: 'bagSpecification',
                   required: false,
+                  include: [{ model: PackingType, as: 'packingType', required: false }],
                 },
               ],
             },
@@ -4647,10 +4651,8 @@ export class ShipmentService {
     const buyer = contract.buyer || {};
     const seller = contract.seller || {};
     const company = primaryShipment.company || contract.company || {};
-    const bagSizeKg = Number(item.bagSpecification?.size || 0);
-    const totalBags = bagSizeKg
-      ? Math.round((totalQuantityMt * 1000) / bagSizeKg)
-      : 0;
+    const bagSizeKg = getBagWeightKg(item);
+    const totalBags = calculateBagCount(totalQuantityMt, bagSizeKg);
 
     let pcLoadingPlace: string | null = null;
     try {

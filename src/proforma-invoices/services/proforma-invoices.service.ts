@@ -36,6 +36,11 @@ import {
   parseAdvancePaymentTerm,
 } from '../utils/advance-payment.util';
 import { resolveSellerExporterRef } from '../../common/utils/seller-exporter-ref.util';
+import {
+  buildPackagesText,
+  calculateBagCount,
+  getBagWeightKg,
+} from '../../common/utils/bag-weight.util';
 
 export const PROFORMA_INVOICE_STATUSES = [
   'Draft',
@@ -185,7 +190,10 @@ export class ProformaInvoicesService {
               model: BagSpecification,
               as: 'bagSpecification',
               required: false,
-              include: [{ model: BagType, as: 'bagType', required: false }],
+              include: [
+                { model: BagType, as: 'bagType', required: false },
+                { model: PackingType, as: 'packingType', required: false },
+              ],
             },
           ],
         },
@@ -297,12 +305,13 @@ export class ProformaInvoicesService {
     const goodsItems: ProformaGoodsItem[] = items.map((it: any, idx: number) => {
       const productName = String(it?.product?.name || 'COMMODITY').trim();
       const hsCode = String(it?.product?.hsCode || '').trim();
-      const packingType = String(it?.packingType?.name || '').trim();
+      const packingType = String(
+        it?.packingType?.name || it?.bagSpecification?.packingType?.name || '',
+      ).trim();
       const bagType = String(
         it?.bagType?.name || it?.bagSpecification?.bagType?.name || '',
       ).trim();
       const origin = String(it?.origin || contract.originCountry || '').trim();
-      const quality = String(it?.quality || '').trim();
       const marking = String(it?.marking || '').trim();
       const qty = Number(it?.quantity || 0);
       const rate = Number(it?.unitPrice || 0);
@@ -324,14 +333,23 @@ export class ProformaInvoicesService {
         const containerLabel = formatContainerType(it?.containerType);
         descLines.push(`${countLabel} × ${containerLabel} CONTAINER OF`);
       }
-      descLines.push(productName.toUpperCase());
+      const productWithOrigin = [
+        productName.toUpperCase(),
+        origin ? `${origin.toUpperCase()} ORIGIN` : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      descLines.push(productWithOrigin);
       if (hsCode) descLines.push(`HS CODE : ${hsCode.toUpperCase()}`);
-      if (quality) descLines.push(quality);
-      if (origin) descLines.push(`${origin.toUpperCase()} ORIGIN`);
 
-      const pkgLines = [];
-      if (bagType) pkgLines.push(bagType.toUpperCase());
-      if (packingType) pkgLines.push(packingType.toUpperCase());
+      const bagSize = getBagWeightKg(it);
+      const bagCount = calculateBagCount(qty, bagSize);
+      const noAndKindOfPackages = buildPackagesText({
+        totalBags: bagCount,
+        bagTypeName: bagType,
+        packingTypeName: packingType,
+        emptyFallback: 'STANDARD PACKING',
+      });
 
       return {
         id: it?.id || idx + 1,
@@ -340,10 +358,10 @@ export class ProformaInvoicesService {
         origin,
         packingType,
         bagType,
-        quality,
+        quality: '',
         marking,
         descriptionOfGoods: descLines.join('\n'),
-        noAndKindOfPackages: pkgLines.join('\n') || 'STANDARD PACKING',
+        noAndKindOfPackages,
         quantity: qty,
         quantityUnit: 'MT',
         rate,

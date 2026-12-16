@@ -37,24 +37,11 @@ import {
   resolveBusinessTransactionId,
 } from '../../system/utils/business-reference-query.util';
 import { resolveSellerExporterRef } from '../../common/utils/seller-exporter-ref.util';
-
-function getBagWeightKg(item: any): number {
-  const specificationWeight = Number(item?.bagSpecification?.size);
-  if (Number.isFinite(specificationWeight) && specificationWeight > 0) {
-    return specificationWeight;
-  }
-
-  const packingTypeName = String(
-    item?.packingType?.name || item?.bagSpecification?.packingType?.name || '',
-  );
-  const weightMatch = packingTypeName.match(
-    /(\d+(?:[.,]\d+)?)\s*(?:KG|KGS|KILOGRAMS?)/i,
-  );
-  if (!weightMatch) return 0;
-
-  const weight = Number(weightMatch[1].replace(',', '.'));
-  return Number.isFinite(weight) && weight > 0 ? weight : 0;
-}
+import {
+  buildPackagesText,
+  calculateBagCount,
+  getBagWeightKg,
+} from '../../common/utils/bag-weight.util';
 
 @Injectable()
 export class ExportInvoicesService {
@@ -598,7 +585,9 @@ export class ExportInvoicesService {
     const contractItems = contract.items || [];
     const goodsItems = contractItems.map((item: any, idx: number) => {
       const product = item.product || {};
-      const packing = String(item.packingType?.name || '').trim();
+      const packing = String(
+        item.packingType?.name || item.bagSpecification?.packingType?.name || '',
+      ).trim();
       const bagType = String(
         item.bagType?.name || item.bagSpecification?.bagType?.name || '',
       ).trim();
@@ -608,26 +597,13 @@ export class ExportInvoicesService {
       const rate = Number(item.unitPrice || 0);
       const amount = parseFloat((qty * rate).toFixed(2));
 
-      // Calculate package count if bags
-      let packageText = '';
-      const packingLines = ['PACKING:'];
-      if (bagType) packingLines.push(bagType.toUpperCase());
-      if (packing) {
-        packingLines.push(
-          packing.toUpperCase() === 'BULK'
-            ? 'IN BULK'
-            : `OF ${packing.toUpperCase()} EACH`,
-        );
-      }
-      if (bagSize > 0 && qty > 0) {
-        const bagCount = Math.round((qty * 1000) / bagSize);
-        packageText = `${bagCount} BAGS\n${packingLines.join('\n')}`;
-      } else {
-        packageText =
-          packing.toUpperCase() === 'BULK'
-            ? 'IN BULK'
-            : packingLines.join('\n');
-      }
+      // Calculate package count when bag weight is defined (KG / MT / GM)
+      const bagCount = calculateBagCount(qty, bagSize);
+      const packageText = buildPackagesText({
+        totalBags: bagCount,
+        bagTypeName: bagType,
+        packingTypeName: packing,
+      });
 
       const containerStr =
         containerNumbers.length > 0
@@ -655,7 +631,16 @@ export class ExportInvoicesService {
         resolvedTruckNumbers.length > 0
           ? `${resolvedTruckNumbers.length} TRUCK CONTAIN\n`
           : '';
-      const descriptionOfGoods = `${truckPrefix}${product.name || 'COMMODITY'}\n${item.quality ? item.quality + '\n' : ''}${item.origin ? item.origin + ' ORIGIN' : ''}`.trim();
+      const resolvedOrigin = String(
+        item.origin || contract.originCountry || '',
+      ).trim();
+      const productWithOrigin = [
+        product.name || 'COMMODITY',
+        resolvedOrigin ? `${resolvedOrigin} ORIGIN` : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      const descriptionOfGoods = `${truckPrefix}${productWithOrigin}`.trim();
 
       return {
         id: item.id || idx + 1,
@@ -1955,29 +1940,18 @@ export class ExportInvoicesService {
       (s) => s.shipmentReference || `SHP-${s.id}`,
     );
 
-    const buildPackagesText = (
-      totalBags: number,
-      bagTypeName: string,
-      packingTypeName: string,
-    ): string => {
-      const packUpper = packingTypeName.trim().toUpperCase();
-      if (totalBags <= 0 && packUpper === 'BULK') return 'IN BULK';
-      const lines = totalBags > 0 ? [`${totalBags} BAGS`, 'PACKING:'] : ['PACKING:'];
-      const bagUpper = bagTypeName.trim().toUpperCase();
-      if (bagUpper) lines.push(bagUpper);
-      if (packUpper) {
-        lines.push(packUpper === 'BULK' ? 'IN BULK' : `OF ${packUpper} EACH`);
-      }
-      return lines.join('\n');
-    };
-
     const buildDescriptionText = (
       unitCount: number,
       containerTypeLabel: string,
       productName: string,
       qtyMt: number,
+      originName: string,
     ): string => {
       const productUpper = (productName || 'COMMODITY').trim().toUpperCase();
+      const originUpper = String(originName || '').trim().toUpperCase();
+      const productWithOrigin = originUpper
+        ? `${productUpper} ${originUpper} ORIGIN`
+        : productUpper;
       const containerUpper = (containerTypeLabel || '20 FT')
         .trim()
         .toUpperCase();
@@ -1985,10 +1959,10 @@ export class ExportInvoicesService {
         return `${qtyMt} MT IN BULK\nOF\n${productUpper}`;
       }
       if (transportModeNorm === 'ROAD') {
-        return `${unitCount} TRUCK CONTAIN OF\n${productUpper}`;
+        return `${unitCount} TRUCK CONTAIN\n${productWithOrigin}`;
       }
       if (transportModeNorm === 'RAIL') {
-        return `${unitCount} TRUCK CONTAIN OF\n${productUpper}`;
+        return `${unitCount} TRUCK CONTAIN\n${productWithOrigin}`;
       }
       if (transportModeNorm === 'AIR') {
         return `${unitCount} ${unitCount === 1 ? 'AIR SHIPMENT' : 'AIR SHIPMENTS'}\nOF\n${productUpper}`;
@@ -2004,6 +1978,7 @@ export class ExportInvoicesService {
     interface AggregatedContractItemGroup {
       key: string;
       productName: string;
+      originName: string;
       bagTypeName: string;
       packingTypeName: string;
       containerTypeLabel: string;
@@ -2047,9 +2022,10 @@ export class ExportInvoicesService {
       const qualityKey = String(it?.quality || '')
         .trim()
         .toUpperCase();
-      const originKey = String(it?.origin || '')
-        .trim()
-        .toUpperCase();
+      const originName = String(
+        it?.origin || contract.originCountry || '',
+      ).trim();
+      const originKey = originName.toUpperCase();
       const overrideMarking =
         printOverrides[`marking_${itemIdx}`] ??
         (itemIdx === 0 ? printOverrides.marking_0 : '');
@@ -2076,6 +2052,7 @@ export class ExportInvoicesService {
         mergedItemGroupMap.set(sig, {
           key: sig,
           productName,
+          originName,
           bagTypeName,
           packingTypeName,
           containerTypeLabel,
@@ -2094,6 +2071,7 @@ export class ExportInvoicesService {
       const baseGroup: AggregatedContractItemGroup = mergedItemGroups[0] || {
         key: 'default',
         productName: 'COMMODITY',
+        originName: String(contract.originCountry || '').trim(),
         bagTypeName: '',
         packingTypeName: '',
         containerTypeLabel: String(contract.containerType || '20 FT')
@@ -2126,10 +2104,7 @@ export class ExportInvoicesService {
             .reduce((sum, s) => sum + Number(s.quantity || 0), 0)
             .toFixed(3),
         );
-        const totalBags =
-          baseGroup.bagSize > 0 && qty > 0
-            ? Math.round((qty * 1000) / baseGroup.bagSize)
-            : 0;
+        const totalBags = calculateBagCount(qty, baseGroup.bagSize);
         const containerCount = bucketShipments.reduce(
           (sum, s) =>
             sum + (Number(s.noOfContainers) > 0 ? Number(s.noOfContainers) : 1),
@@ -2147,16 +2122,17 @@ export class ExportInvoicesService {
           shipmentReferences: refsInBucket,
           marksAndNos: formatMarksForShipments(baseGroup.markingText),
           containerNo: '',
-          noAndKindOfPackages: buildPackagesText(
+          noAndKindOfPackages: buildPackagesText({
             totalBags,
-            baseGroup.bagTypeName,
-            baseGroup.packingTypeName,
-          ),
+            bagTypeName: baseGroup.bagTypeName,
+            packingTypeName: baseGroup.packingTypeName,
+          }),
           descriptionOfGoods: buildDescriptionText(
             containerCount,
             baseGroup.containerTypeLabel,
             baseGroup.productName,
             qty,
+            baseGroup.originName,
           ),
           quantity: qty,
           quantityUnit: 'MT',
@@ -2191,10 +2167,7 @@ export class ExportInvoicesService {
             : parseFloat((totalSelectedQty * share).toFixed(3));
         remainingQty = parseFloat((remainingQty - qty).toFixed(3));
 
-        const totalBags =
-          grp.bagSize > 0 && qty > 0
-            ? Math.round((qty * 1000) / grp.bagSize)
-            : 0;
+        const totalBags = calculateBagCount(qty, grp.bagSize);
         const unitCount = Math.max(
           1,
           Math.round(totalShipmentContainers * share),
@@ -2208,16 +2181,17 @@ export class ExportInvoicesService {
           shipmentReferences: allShipmentRefs,
           marksAndNos: formatMarksForShipments(grp.markingText),
           containerNo: '',
-          noAndKindOfPackages: buildPackagesText(
+          noAndKindOfPackages: buildPackagesText({
             totalBags,
-            grp.bagTypeName,
-            grp.packingTypeName,
-          ),
+            bagTypeName: grp.bagTypeName,
+            packingTypeName: grp.packingTypeName,
+          }),
           descriptionOfGoods: buildDescriptionText(
             unitCount,
             grp.containerTypeLabel,
             grp.productName,
             qty,
+            grp.originName,
           ),
           quantity: qty,
           quantityUnit: 'MT',
