@@ -2509,12 +2509,6 @@ export class PackingListsService {
         required: false,
         include: [
           {
-            model: Partner,
-            as: 'seller',
-            attributes: ['id', 'entityName'],
-            required: false,
-          },
-          {
             model: BusinessTransaction,
             as: 'businessTransaction',
             attributes: ['id', 'businessReference'],

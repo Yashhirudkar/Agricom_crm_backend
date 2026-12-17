@@ -837,5 +837,114 @@ describe('SalesContractService - Rail Freight / Wagon divisibility exception', (
         expect.anything(),
       );
     });
+
+    it('update() regenerates Contract No. using AGPL prefix when Seller changes to AGRICOM IMPEX PVT LTD', async () => {
+      const mockExistingContract: any = {
+        id: 10,
+        companyId: 1,
+        enquiryId: 'enq-uuid-10',
+        sellerId: 431,
+        buyerId: 3285,
+        financialYear: '2026-2027',
+        seller: { id: 431, entityName: 'AGRICOM IMPEX', linkedCompanyId: 2 },
+        contractNumber: 'FA.1912627',
+        totalQuantity: 88,
+        totalAmount: 44000,
+        status: 'Active',
+        printOverrides: {},
+        update: jest.fn().mockResolvedValue(true),
+      };
+      jest.spyOn(service, 'findOne').mockResolvedValue(mockExistingContract);
+      jest.spyOn(Partner, 'findOne').mockImplementation(async (opts: any) => {
+        if (opts?.where?.id === 4590) {
+          return {
+            id: 4590,
+            entityName: 'AGRICOM IMPEX PVT LTD',
+            linkedCompanyId: 1,
+          } as any;
+        }
+        return {
+          id: 3285,
+          entityName: 'FIRMA HANDLOWA WELTSAMEN LUKASZ GAWORSKI',
+        } as any;
+      });
+      mockSequelize.query
+        .mockResolvedValueOnce([]) // pg_advisory_xact_lock
+        .mockResolvedValueOnce([]); // existing AGPL contracts
+
+      await service.update(
+        10,
+        {
+          sellerId: 4590,
+          contractNumber: 'FA.1912627',
+          shipments: [
+            { shipmentNo: 1, shipmentDate: '2026-12-15', quantity: 88, noOfContainers: 4 },
+          ],
+        } as any,
+        { companyId: 1, userId: 1 },
+      );
+
+      expect(mockExistingContract.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sellerId: 4590,
+          contractNumber: 'AGPL.15012627',
+        }),
+        expect.anything(),
+      );
+      expect(mockShipmentModel.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          shipmentReference: 'AGPL.15012627/1/C4/DEC/26',
+        }),
+        expect.anything(),
+      );
+    });
+
+    it('update() regenerates Contract No. when existing enquiry contract prefix mismatches AGRICOM IMPEX PVT LTD', async () => {
+      const mockExistingContract: any = {
+        id: 10,
+        companyId: 1,
+        enquiryId: 'enq-uuid-10',
+        sellerId: 4590,
+        buyerId: 3285,
+        financialYear: '2026-2027',
+        seller: {
+          id: 4590,
+          entityName: 'AGRICOM IMPEX PVT LTD',
+          linkedCompanyId: 1,
+        },
+        contractNumber: 'FA.1912627',
+        totalQuantity: 88,
+        totalAmount: 44000,
+        status: 'Active',
+        printOverrides: {},
+        update: jest.fn().mockResolvedValue(true),
+      };
+      jest.spyOn(service, 'findOne').mockResolvedValue(mockExistingContract);
+      jest.spyOn(Partner, 'findOne').mockResolvedValue({
+        id: 3285,
+        entityName: 'FIRMA HANDLOWA WELTSAMEN LUKASZ GAWORSKI',
+      } as any);
+      mockSequelize.query
+        .mockResolvedValueOnce([]) // pg_advisory_xact_lock
+        .mockResolvedValueOnce([{ contract_number: 'agpl.1912627' }]);
+
+      await service.update(
+        10,
+        {
+          sellerId: 4590,
+          shipments: [
+            { shipmentNo: 1, shipmentDate: '2026-12-15', quantity: 88, noOfContainers: 4 },
+          ],
+        } as any,
+        { companyId: 1, userId: 1 },
+      );
+
+      expect(mockExistingContract.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          contractNumber: 'AGPL.1952627',
+        }),
+        expect.anything(),
+      );
+    });
   });
 });

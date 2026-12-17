@@ -11,17 +11,20 @@ import { Type, Transform } from 'class-transformer';
 const toNumber = ({ value }: { value: unknown }) =>
   value === '' || value === null || value === undefined ? 0 : Number(value);
 
+const toOptionalNumber = ({ value }: { value: unknown }) =>
+  value === '' || value === undefined
+    ? undefined
+    : value === null
+      ? null
+      : Number(value);
+
 export class ExportGoodsItemDto {
   @IsOptional()
   id?: string | number;
 
   @IsOptional()
   @IsNumber()
-  @Transform(({ value }) =>
-    value === '' || value === null || value === undefined
-      ? undefined
-      : Number(value),
-  )
+  @Transform(toOptionalNumber)
   shipmentId?: number;
 
   @IsOptional()
@@ -84,6 +87,7 @@ export class CreateExportInvoiceDto {
 
   @IsOptional()
   @IsNumber()
+  @Transform(toOptionalNumber)
   stuffingGroupId?: number;
 
   @IsOptional()

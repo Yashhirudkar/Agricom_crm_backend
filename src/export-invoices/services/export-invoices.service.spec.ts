@@ -861,6 +861,105 @@ describe('ExportInvoicesService - Single vs Combined Group Invoice', () => {
       expect(updated.metadata.stuffingIds).toEqual([12, 14]);
       expect(updated.metadata.shipmentIds).toEqual([21, 22]);
       expect(updated.shipments).toHaveLength(2);
+
+      // Full edit across header, references, parties, transport, bank, declaration, notes, and goods
+      const fullEdited: any = await service.update(
+        777,
+        {
+          salesContractId: 50,
+          shipmentId: 999,
+          stuffingGroupId: 88,
+          shipmentIds: [999],
+          stuffingIds: [999],
+          executionGroupIds: [999],
+          invoiceNumber: 'EXP-055-00125',
+          invoiceDate: '2026-12-20',
+          exporterRef: 'I.E.C. NO.CUSTOM-99',
+          sellerOrderNo: 'SC-EDITED',
+          sellerOrderDate: '2026-11-15',
+          otherRef: 'OTHER-REF-2',
+          buyerOrderNo: 'PO-2026-77',
+          buyerOrderDate: '2026-11-20',
+          sellerDetails: {
+            name: 'AGRICOM IMPEX',
+            address: 'Edited Seller Address',
+            country: 'INDIA',
+          },
+          consigneeDetails: {
+            name: 'EDITED CONSIGNEE LLC',
+            address: 'Edited Consignee Address',
+            country: 'UAE',
+          },
+          notifyPartyDetails: {
+            name: 'EDITED NOTIFY PARTY',
+            address: 'Edited Notify Address',
+            country: 'UAE',
+          },
+          buyerOtherThanConsignee: {
+            name: 'ALT BUYER',
+            address: 'Alt Address',
+          },
+          countryOfOrigin: 'INDIA',
+          countryOfFinalDestination: 'SAUDI ARABIA',
+          termsOfDeliveryPayment: 'CIF JEDDAH',
+          carriageBy: 'SHIP',
+          placeOfReceiptByPreCarrier: 'NAGPUR ICD',
+          placeOfLoading: 'NHAVA SHEVA',
+          placeOfUnloading: 'JEDDAH',
+          finalDestination: 'JEDDAH',
+          bankKey: 'ICICI',
+          bankDetails: {
+            key: 'ICICI',
+            bankName: 'ICICI BANK',
+            accountNumber: '123456',
+            formattedText: 'ICICI BANK TEXT',
+          },
+          declaration: 'EDITED DECLARATION',
+          remarks: 'EDITED INVOICE NOTES',
+          goodsItems: [
+            {
+              id: 'group-1',
+              shipmentId: 21,
+              shipmentReference: '00125/1/C1/AUG/26, 00125/2/C1/AUG/26',
+              marksAndNos: 'EDITED MARKS',
+              containerNo: '',
+              noAndKindOfPackages: '880 BAGS',
+              descriptionOfGoods: 'SESAME SEEDS EDITED',
+              quantity: 44,
+              quantityUnit: 'MT',
+              rate: 1600,
+              amount: 70400,
+            },
+          ],
+          currency: 'USD',
+        } as any,
+        { id: 1, companyId: 1 },
+      );
+
+      expect(mockInvoiceModel.create).not.toHaveBeenCalled();
+      expect(fullEdited.id).toBe(777);
+      expect(fullEdited.invoiceNumber).toBe('EXP-055-00125');
+      expect(fullEdited.shipmentId).toBe(21);
+      expect(fullEdited.invoiceDate).toBe('2026-12-20');
+      expect(fullEdited.exporterRef).toBe('I.E.C. NO.CUSTOM-99');
+      expect(fullEdited.sellerOrderNo).toBe('SC-EDITED');
+      expect(fullEdited.otherRef).toBe('OTHER-REF-2');
+      expect(fullEdited.buyerOrderNo).toBe('PO-2026-77');
+      expect(fullEdited.consigneeDetails.name).toBe('EDITED CONSIGNEE LLC');
+      expect(fullEdited.notifyPartyDetails.name).toBe('EDITED NOTIFY PARTY');
+      expect(fullEdited.countryOfFinalDestination).toBe('SAUDI ARABIA');
+      expect(fullEdited.placeOfLoading).toBe('NHAVA SHEVA');
+      expect(fullEdited.bankDetails.bankName).toBe('ICICI BANK');
+      expect(fullEdited.declaration).toBe('EDITED DECLARATION');
+      expect(fullEdited.remarks).toBe('EDITED INVOICE NOTES');
+      expect(fullEdited.totalQuantity).toBe(44);
+      expect(fullEdited.totalAmount).toBe(70400);
+      expect(fullEdited.metadata.placeOfReceiptByPreCarrier).toBe('NAGPUR ICD');
+      expect(fullEdited.metadata.isMultiShipment).toBe(true);
+      expect(fullEdited.metadata.stuffingIds).toEqual([12, 14]);
+      expect(fullEdited.metadata.shipmentIds).toEqual([21, 22]);
+      expect(fullEdited.shipmentIds).toEqual([21, 22]);
+      expect(fullEdited.shipments).toHaveLength(2);
     });
 
     it('auto-populates invoiceNumber and sequenceNumber identically via previewNextNumber for executionGroupIds as well', async () => {
@@ -1202,6 +1301,92 @@ describe('ExportInvoicesService - Single vs Combined Group Invoice', () => {
       );
       expect(createdPvt.exporterRef).toBe('I.E.C. NO.ABBCA7540G');
       expect(createdPvt.sellerDetails.taxId).toBe('I.E.C. NO.ABBCA7540G');
+    });
+
+    it('generates AGPL/{SEQ}/{RunningNumber} when Seller Order No. starts with AGPL. while keeping EXP-{SEQ}-{Code} for non-AGPL orders', async () => {
+      const agplSeqState = {
+        companyId: 1,
+        prefix: 'AGPL',
+        currentSequence: 30,
+        paddingLength: 3,
+        formatPattern: '{PREFIX}/{SEQ}/{CONTRACT}',
+        save: jest.fn().mockResolvedValue(undefined),
+      };
+      const expSeqState = {
+        companyId: 1,
+        prefix: 'EXP',
+        currentSequence: 30,
+        paddingLength: 3,
+        formatPattern: '{PREFIX}-{SEQ}-{CONTRACT}',
+        save: jest.fn().mockResolvedValue(undefined),
+      };
+      const realSequenceModel: any = {
+        findOne: jest.fn().mockImplementation(async ({ where }: any) => {
+          if (where?.prefix === 'AGPL') return agplSeqState;
+          return expSeqState;
+        }),
+        create: jest.fn(),
+      };
+      const realInvNumService = new InvoiceNumberService(
+        realSequenceModel,
+        mockInvoiceModel,
+      );
+      const svcWithRealNum = new ExportInvoicesService(
+        mockInvoiceModel,
+        mockShipmentModel,
+        mockContractModel,
+        mockStuffingModel,
+        mockPurchaseContractModel,
+        mockBankProvider,
+        realInvNumService,
+        mockSignatureProvider,
+        mockStuffingGroupModel,
+        mockStuffingGroupItemModel,
+        mockInvoiceStuffingGroupModel,
+      );
+
+      const shAgpl = buildShipment(51, 'AGPL.1992627/1/C1/DEC/26', 22, 'TRK-1');
+      shAgpl.salesContract.contractNumber = 'AGPL.1992627';
+      shAgpl.stuffingExecution.id = 151;
+      mockShipmentModel.findByPk.mockResolvedValue(shAgpl);
+
+      const agplInit: any = await svcWithRealNum.initFromShipment(51, {
+        companyId: 1,
+      });
+      expect(agplInit.invoiceNumber).toBe('AGPL/031/1992627');
+      expect(agplInit.sequenceNumber).toBe(31);
+      expect(agplInit.sellerOrderNo).toBe('AGPL.1992627');
+
+      const previewAgpl: any = await svcWithRealNum.previewNextNumber(
+        1,
+        'AGPL.1992627',
+        31,
+      );
+      expect(previewAgpl.invoiceNumber).toBe('AGPL/031/1992627');
+      expect(previewAgpl.prefix).toBe('AGPL');
+
+      const previewExp: any = await svcWithRealNum.previewNextNumber(
+        1,
+        'VA.2512627',
+        31,
+      );
+      expect(previewExp.invoiceNumber).toBe('EXP-031-2512627');
+      expect(previewExp.prefix).toBe('EXP');
+
+      const createdAgpl: any = await svcWithRealNum.create(
+        {
+          salesContractId: 50,
+          shipmentId: 51,
+          sellerOrderNo: 'AGPL.1992627',
+          sequenceNumber: 31,
+          invoiceNumber: 'EXP-031-1992627',
+          goodsItems: [],
+        } as any,
+        { id: 1, companyId: 1 },
+      );
+      expect(createdAgpl.invoiceNumber).toBe('AGPL/031/1992627');
+      expect(createdAgpl.sequenceNumber).toBe(31);
+      expect(agplSeqState.currentSequence).toBe(31);
     });
   });
 });

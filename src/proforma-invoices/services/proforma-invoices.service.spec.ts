@@ -360,4 +360,67 @@ describe('ProformaInvoicesService Edit & Regenerate', () => {
     );
     expect(updatedPayload.goodsItems[0].quality).toBe('');
   });
+
+  it('findAll, findOne, and regenerate resolve Sales Contract Business Ref No. (REF-XXXXXX) from BusinessTransaction', async () => {
+    const rowWithLegacyCodeRef: any = {
+      id: 21,
+      companyId: 1,
+      salesContractId: 55,
+      piNumber: 'PI-2752627',
+      contractNumber: 'EA.2752627',
+      businessRef: '00150',
+      salesContract: {
+        id: 55,
+        contractNumber: 'EA.2752627',
+        exportCommercialCode: '00150',
+        advancePercentage: 25,
+        seller: { id: 1, entityName: 'AGRICOM IMPEX' },
+        businessTransaction: { id: 26, businessReference: 'REF-000026' },
+      },
+      setDataValue: jest.fn(function (this: any, k: string, v: any) {
+        this[k] = v;
+      }),
+    };
+
+    const { service, piModel, salesContractModel } = createMocks(rowWithLegacyCodeRef);
+    salesContractModel.findAll = jest.fn().mockResolvedValue([{ id: 55 }]);
+    piModel.findAndCountAll.mockResolvedValue({
+      rows: [rowWithLegacyCodeRef],
+      count: 1,
+    });
+
+    const listRes: any = await service.findAll(
+      {
+        page: 1,
+        limit: 20,
+        search: 'REF-000026',
+        sortBy: 'businessReference',
+        sortOrder: 'ASC',
+      },
+      { companyId: 1 },
+    );
+
+    expect(salesContractModel.findAll).toHaveBeenCalled();
+    expect(piModel.findAndCountAll).toHaveBeenCalledWith(
+      expect.objectContaining({
+        order: expect.arrayContaining([
+          [
+            expect.objectContaining({ as: 'salesContract' }),
+            expect.objectContaining({ as: 'businessTransaction' }),
+            'businessReference',
+            'ASC',
+          ],
+        ]),
+      }),
+    );
+    expect(listRes.data[0].businessReference).toBe('REF-000026');
+    expect(listRes.data[0].businessRef).toBe('REF-000026');
+    expect(rowWithLegacyCodeRef.setDataValue).toHaveBeenCalledWith(
+      'businessReference',
+      'REF-000026',
+    );
+
+    const oneRes: any = await service.findOne(21, { companyId: 1 });
+    expect(oneRes.businessReference).toBe('REF-000026');
+  });
 });

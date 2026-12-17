@@ -4,7 +4,7 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/sequelize';
-import { Op, Transaction } from 'sequelize';
+import { Op, Transaction, Sequelize } from 'sequelize';
 import {
   ProformaInvoice,
   ProformaGoodsItem,
@@ -172,7 +172,19 @@ export class ProformaInvoicesService {
         { model: PaymentTerm, as: 'paymentTerm', required: false },
         { model: ShipmentType, as: 'shipmentType', required: false },
         { model: DomesticBank, as: 'domesticBank', required: false },
-        { model: Enquiry, as: 'enquiry', required: false },
+        {
+          model: Enquiry,
+          as: 'enquiry',
+          required: false,
+          include: [
+            {
+              model: BusinessTransaction,
+              as: 'businessTransaction',
+              attributes: ['id', 'businessReference'],
+              required: false,
+            },
+          ],
+        },
         {
           model: BusinessTransaction,
           as: 'businessTransaction',
@@ -420,7 +432,9 @@ export class ProformaInvoicesService {
     const enquiryAny: any = contract.enquiry;
     const btAny: any = contract.businessTransaction;
     const businessRef =
+      btAny?.businessReference ||
       enquiryAny?.businessReference ||
+      enquiryAny?.businessTransaction?.businessReference ||
       btAny?.referenceCode ||
       btAny?.code ||
       contract.exportCommercialCode ||
@@ -801,6 +815,54 @@ export class ProformaInvoicesService {
     };
   }
 
+  private resolveSalesContractBusinessReference(row: any): string | null {
+    const btRef = String(
+      row?.salesContract?.businessTransaction?.businessReference || '',
+    ).trim();
+    if (btRef) {
+      return btRef;
+    }
+    const rawBusinessRef = String(row?.businessRef || '').trim();
+    if (rawBusinessRef && /^REF-/i.test(rawBusinessRef)) {
+      return rawBusinessRef;
+    }
+    if (rawBusinessRef) {
+      return rawBusinessRef;
+    }
+    const fallbackCode = String(
+      row?.salesContract?.exportCommercialCode ||
+        row?.contractNumber ||
+        row?.salesContract?.contractNumber ||
+        '',
+    ).trim();
+    return fallbackCode || null;
+  }
+
+  private applyDerivedPiFields(row: any): void {
+    if (!row) return;
+    const sellerName =
+      row?.salesContract?.seller?.entityName ||
+      row?.sellerDetails?.name ||
+      null;
+    const mapped = resolveSellerExporterRef(sellerName);
+    if (mapped) {
+      if (typeof row.setDataValue === 'function') {
+        row.setDataValue('exporterRef', mapped.exporterRef);
+        row.setDataValue('iecNumber', mapped.iecNumber);
+      }
+      row.exporterRef = mapped.exporterRef;
+      row.iecNumber = mapped.iecNumber;
+    }
+
+    const businessReference = this.resolveSalesContractBusinessReference(row);
+    if (typeof row.setDataValue === 'function') {
+      row.setDataValue('businessReference', businessReference);
+      row.setDataValue('businessRef', businessReference);
+    }
+    row.businessReference = businessReference;
+    row.businessRef = businessReference;
+  }
+
   async findAll(query: QueryProformaInvoiceDto, user: any) {
     const page = Number(query.page) || 1;
     const limit = Number(query.limit) || 25;
@@ -819,14 +881,98 @@ export class ProformaInvoicesService {
     }
     if (query.search?.trim()) {
       const q = `%${query.search.trim()}%`;
-      where[Op.or] = [
+      const orConditions: any[] = [
         { piNumber: { [Op.iLike]: q } },
         { contractNumber: { [Op.iLike]: q } },
         { businessRef: { [Op.iLike]: q } },
         { productName: { [Op.iLike]: q } },
         { paymentTerms: { [Op.iLike]: q } },
       ];
+      if (this.piModel.sequelize) {
+        orConditions.push(
+          Sequelize.where(
+            Sequelize.literal("COALESCE(buyer_details->>'name', '')"),
+            { [Op.iLike]: q },
+          ),
+        );
+      }
+      const matchedContractIds = new Set<number>();
+      if (typeof this.salesContractModel?.findAll === 'function') {
+        const matchedContracts = await this.salesContractModel.findAll({
+          where: {
+            ...(companyId ? { companyId } : {}),
+            [Op.or]: [
+              { exportCommercialCode: { [Op.iLike]: q } },
+              { contractNumber: { [Op.iLike]: q } },
+            ],
+          },
+          attributes: ['id'],
+        });
+        for (const c of matchedContracts || []) {
+          const cid = Number((c as any).id);
+          if (Number.isSafeInteger(cid) && cid > 0) {
+            matchedContractIds.add(cid);
+          }
+        }
+
+        try {
+          if (typeof BusinessTransaction?.findAll === 'function') {
+            const matchedTxs = await BusinessTransaction.findAll({
+              where: {
+                ...(companyId ? { companyId } : {}),
+                businessReference: { [Op.iLike]: q },
+              },
+              attributes: ['id'],
+            });
+            const txIds = (matchedTxs || [])
+              .map((t: any) => Number(t.id))
+              .filter((tid: number) => Number.isSafeInteger(tid) && tid > 0);
+            if (txIds.length > 0) {
+              const txContracts = await this.salesContractModel.findAll({
+                where: { businessTransactionId: { [Op.in]: txIds } },
+                attributes: ['id'],
+              });
+              for (const c of txContracts || []) {
+                const cid = Number((c as any).id);
+                if (Number.isSafeInteger(cid) && cid > 0) {
+                  matchedContractIds.add(cid);
+                }
+              }
+            }
+          }
+        } catch {
+          // Ignore when BusinessTransaction is not initialized in unit tests
+        }
+      }
+      if (matchedContractIds.size > 0) {
+        orConditions.push({
+          salesContractId: { [Op.in]: Array.from(matchedContractIds) },
+        });
+      }
+      where[Op.or] = orConditions;
     }
+
+    const sortOrder =
+      String(query.sortOrder || '').toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
+    const order: any[] =
+      query.sortBy === 'businessReference'
+        ? [
+            [
+              { model: SalesContract, as: 'salesContract' },
+              { model: BusinessTransaction, as: 'businessTransaction' },
+              'businessReference',
+              sortOrder,
+            ],
+            ['businessRef', sortOrder],
+            ['createdAt', 'DESC'],
+          ]
+        : query.sortBy === 'piNumber'
+          ? [['piNumber', sortOrder]]
+          : query.sortBy === 'totalAmount'
+            ? [['totalAmount', sortOrder]]
+            : query.sortBy === 'productName'
+              ? [['productName', sortOrder]]
+              : [['createdAt', sortOrder]];
 
     const { rows, count } = await this.piModel.findAndCountAll({
       where,
@@ -834,7 +980,13 @@ export class ProformaInvoicesService {
         {
           model: SalesContract,
           as: 'salesContract',
-          attributes: ['id', 'contractNumber', 'advancePercentage'],
+          attributes: [
+            'id',
+            'contractNumber',
+            'exportCommercialCode',
+            'advancePercentage',
+            'businessTransactionId',
+          ],
           required: false,
           include: [
             {
@@ -843,28 +995,22 @@ export class ProformaInvoicesService {
               attributes: ['id', 'entityName'],
               required: false,
             },
+            {
+              model: BusinessTransaction,
+              as: 'businessTransaction',
+              attributes: ['id', 'businessReference'],
+              required: false,
+            },
           ],
         },
       ],
       limit,
       offset,
-      order: [['createdAt', 'DESC']],
+      order,
     });
 
     for (const row of rows as any[]) {
-      const sellerName =
-        row?.salesContract?.seller?.entityName ||
-        row?.sellerDetails?.name ||
-        null;
-      const mapped = resolveSellerExporterRef(sellerName);
-      if (mapped) {
-        if (typeof row.setDataValue === 'function') {
-          row.setDataValue('exporterRef', mapped.exporterRef);
-          row.setDataValue('iecNumber', mapped.iecNumber);
-        }
-        row.exporterRef = mapped.exporterRef;
-        row.iecNumber = mapped.iecNumber;
-      }
+      this.applyDerivedPiFields(row);
     }
 
     return {
@@ -890,13 +1036,25 @@ export class ProformaInvoicesService {
         {
           model: SalesContract,
           as: 'salesContract',
-          attributes: ['id', 'contractNumber', 'advancePercentage'],
+          attributes: [
+            'id',
+            'contractNumber',
+            'exportCommercialCode',
+            'advancePercentage',
+            'businessTransactionId',
+          ],
           required: false,
           include: [
             {
               model: Partner,
               as: 'seller',
               attributes: ['id', 'entityName'],
+              required: false,
+            },
+            {
+              model: BusinessTransaction,
+              as: 'businessTransaction',
+              attributes: ['id', 'businessReference'],
               required: false,
             },
           ],
@@ -906,19 +1064,7 @@ export class ProformaInvoicesService {
     if (!pi) {
       throw new NotFoundException(`Proforma Invoice #${id} not found`);
     }
-    const sellerNameForOne =
-      (pi as any)?.salesContract?.seller?.entityName ||
-      pi?.sellerDetails?.name ||
-      null;
-    const mappedForOne = resolveSellerExporterRef(sellerNameForOne);
-    if (mappedForOne) {
-      if (typeof (pi as any).setDataValue === 'function') {
-        (pi as any).setDataValue('exporterRef', mappedForOne.exporterRef);
-        (pi as any).setDataValue('iecNumber', mappedForOne.iecNumber);
-      }
-      (pi as any).exporterRef = mappedForOne.exporterRef;
-      (pi as any).iecNumber = mappedForOne.iecNumber;
-    }
+    this.applyDerivedPiFields(pi);
     return pi;
   }
 

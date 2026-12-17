@@ -40,17 +40,31 @@ const SELLER_CONFIG_MAP: Record<
   },
 };
 
+const COMPANY_ID_CONFIG_MAP: Record<number, string> = {
+  1: 'AGRICOM IMPEX PVT LTD',
+  2: 'AGRICOM IMPEX',
+};
+
 /**
  * Determine if a seller qualifies for auto-generated contract numbers.
+ * Resolves by linkedCompanyId first when present, falling back to normalized
+ * seller entityName when linkedCompanyId is unavailable.
  * Returns the seller config if yes, undefined otherwise.
  */
-export function getAutoContractConfig(sellerName: string):
+export function getAutoContractConfig(
+  sellerName: string,
+  linkedCompanyId?: number | null,
+):
   | {
       sellerCode: string;
       initialSequence: number;
       includeBuyerInitial: boolean;
     }
   | undefined {
+  if (linkedCompanyId !== undefined && linkedCompanyId !== null) {
+    const mappedKey = COMPANY_ID_CONFIG_MAP[Number(linkedCompanyId)];
+    return mappedKey ? SELLER_CONFIG_MAP[mappedKey] : undefined;
+  }
   if (!sellerName) return undefined;
   const normalized = sellerName
     .trim()
@@ -62,6 +76,35 @@ export function getAutoContractConfig(sellerName: string):
       ? 'AGRICOM IMPEX PVT LTD'
       : normalized;
   return SELLER_CONFIG_MAP[canonicalName];
+}
+
+/**
+ * Returns true if the given contract number matches the configured prefix/pattern
+ * and financial year of the selected Seller's auto-generation rule.
+ */
+export function doesContractNumberMatchSellerConfig(
+  contractNumber: string | null | undefined,
+  config: {
+    sellerCode: string;
+    initialSequence: number;
+    includeBuyerInitial: boolean;
+  },
+  financialYear: string | null | undefined,
+): boolean {
+  if (!contractNumber || !financialYear) return false;
+  try {
+    const fySuffix = getFySuffix(financialYear);
+    return (
+      parseSequenceFromContractNumber(
+        contractNumber,
+        config.sellerCode,
+        fySuffix,
+        config.includeBuyerInitial,
+      ) !== null
+    );
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -170,6 +213,7 @@ export async function generateNextContractNumber(opts: {
   sequelize: Sequelize;
   sellerId: number;
   sellerName: string;
+  linkedCompanyId?: number | null;
   buyerName: string;
   financialYear: string;
   transaction: Transaction;
@@ -178,12 +222,13 @@ export async function generateNextContractNumber(opts: {
     sequelize,
     sellerId,
     sellerName,
+    linkedCompanyId,
     buyerName,
     financialYear,
     transaction,
   } = opts;
 
-  const config = getAutoContractConfig(sellerName);
+  const config = getAutoContractConfig(sellerName, linkedCompanyId);
   if (!config) {
     throw new BadRequestException(
       `Seller "${sellerName}" is not configured for auto contract number generation.`,

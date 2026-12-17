@@ -1,4 +1,4 @@
-import { IsOptional, IsString, IsInt, Min } from 'class-validator';
+import { IsOptional, IsString, IsInt, Min, IsIn } from 'class-validator';
 import { Type } from 'class-transformer';
 
 export class QueryProformaInvoiceDto {
@@ -26,4 +26,20 @@ export class QueryProformaInvoiceDto {
   @Type(() => Number)
   @IsInt()
   salesContractId?: number;
+
+  @IsOptional()
+  @IsString()
+  @IsIn([
+    'businessReference',
+    'createdAt',
+    'piNumber',
+    'totalAmount',
+    'productName',
+  ])
+  sortBy?: string;
+
+  @IsOptional()
+  @IsString()
+  @IsIn(['ASC', 'DESC', 'asc', 'desc'])
+  sortOrder?: string;
 }

@@ -78,6 +78,12 @@ export class ExportInvoicesService {
    * Example: "VA.2512627" -> "2512627".
    * Never uses exportCommercialCode for Export Invoice numbers.
    */
+  /**
+   * Resolves the Seller Order No. token used in Export Invoice Numbers.
+   * Preserves the AGPL prefix when present (e.g. "AGPL.1992627" -> "AGPL.1992627"
+   * for AGPL/{SEQ}/1992627), and extracts numeric contract code for EXP series
+   * (e.g. "VA.2512627" -> "2512627" for EXP-{SEQ}-2512627).
+   */
   public resolveSellerOrderInvoiceCode(
     contractNumber?: string | null,
     fallbackContractNumber?: string | null,
@@ -85,6 +91,9 @@ export class ExportInvoicesService {
     const raw = String(contractNumber || fallbackContractNumber || '').trim();
     if (!raw) return 'SC000000';
     const digitsOnly = raw.replace(/\D+/g, '');
+    if (/^AGPL(?:[.\-/\s]|$)/i.test(raw)) {
+      return digitsOnly ? `AGPL.${digitsOnly}` : raw.replace(/\s+/g, '').toUpperCase();
+    }
     if (digitsOnly) return digitsOnly;
     return raw.replace(/\s+/g, '');
   }
@@ -3743,13 +3752,13 @@ export class ExportInvoicesService {
     (invoice as any).businessReference = businessRef;
 
     const sellerNameForOne =
+      plain.sellerDetails?.name ||
       plain.salesContract?.seller?.entityName ||
       fallbackContract?.seller?.entityName ||
       mappedShipments[0]?.salesContract?.seller?.entityName ||
-      plain.sellerDetails?.name ||
       null;
     const mappedSellerRefForOne = resolveSellerExporterRef(sellerNameForOne);
-    if (mappedSellerRefForOne) {
+    if (mappedSellerRefForOne && !plain.metadata?.manualExporterRef) {
       (invoice as any).setDataValue('exporterRef', mappedSellerRefForOne.exporterRef);
       (invoice as any).exporterRef = mappedSellerRefForOne.exporterRef;
     }
@@ -3858,8 +3867,14 @@ export class ExportInvoicesService {
         };
       });
       dto.goodsItems = goods;
-      dto.totalQuantity = dto.totalQuantity !== undefined ? dto.totalQuantity : totalQty;
-      dto.totalAmount = dto.totalAmount !== undefined ? dto.totalAmount : totalAmt;
+      dto.totalQuantity =
+        dto.totalQuantity !== undefined
+          ? dto.totalQuantity
+          : parseFloat(totalQty.toFixed(3));
+      dto.totalAmount =
+        dto.totalAmount !== undefined
+          ? dto.totalAmount
+          : parseFloat(totalAmt.toFixed(2));
       dto.amountChargeable = dto.amountChargeable !== undefined ? dto.amountChargeable : dto.totalAmount;
       const curr = dto.currency || invoice.currency;
       dto.amountInWords = dto.amountInWords || convertAmountToWords(dto.amountChargeable, curr);
@@ -3896,14 +3911,38 @@ export class ExportInvoicesService {
     const isGrouped = Boolean(
       invAny.isMultiShipment ||
         invoice.stuffingGroupLink ||
-        existingMeta.isMultiShipment,
+        existingMeta.isMultiShipment ||
+        invAny.stuffingGroupId ||
+        existingMeta.stuffingGroupId ||
+        (Array.isArray(invAny.shipmentIds) && invAny.shipmentIds.length > 1),
+    );
+
+    const sellerNameForUpdate =
+      dto.sellerDetails?.name ||
+      (invoice as any).salesContract?.seller?.entityName ||
+      invoice.sellerDetails?.name ||
+      null;
+    const mappedSellerRefForUpdate =
+      resolveSellerExporterRef(sellerNameForUpdate);
+    const hasExplicitExporterRef =
+      dto.exporterRef !== undefined &&
+      dto.exporterRef !== null &&
+      String(dto.exporterRef).trim() !== '';
+    const isManualExporterRef = Boolean(
+      hasExplicitExporterRef &&
+        (!mappedSellerRefForUpdate ||
+          String(dto.exporterRef).trim() !==
+            mappedSellerRefForUpdate.exporterRef),
     );
 
     const updatedMetadata = {
       ...existingMeta,
       ...(dto.metadata || {}),
-      ...(dto.placeOfReceiptByPreCarrier
+      ...(dto.placeOfReceiptByPreCarrier !== undefined
         ? { placeOfReceiptByPreCarrier: dto.placeOfReceiptByPreCarrier }
+        : {}),
+      ...(hasExplicitExporterRef
+        ? { manualExporterRef: isManualExporterRef }
         : {}),
       ...(isGrouped
         ? {
@@ -3951,19 +3990,13 @@ export class ExportInvoicesService {
       ...columnPatch
     } = dto as any;
 
-    const sellerNameForUpdate =
-      (invoice as any).salesContract?.seller?.entityName ||
-      dto.sellerDetails?.name ||
-      invoice.sellerDetails?.name ||
-      null;
-    const mappedSellerRefForUpdate =
-      resolveSellerExporterRef(sellerNameForUpdate);
-
     await invoice.update({
       ...columnPatch,
-      ...(mappedSellerRefForUpdate
-        ? { exporterRef: mappedSellerRefForUpdate.exporterRef }
-        : {}),
+      ...(hasExplicitExporterRef
+        ? { exporterRef: String(dto.exporterRef).trim() }
+        : mappedSellerRefForUpdate
+          ? { exporterRef: mappedSellerRefForUpdate.exporterRef }
+          : {}),
       ...(isGrouped
         ? {}
         : dtoShipmentId !== undefined

@@ -381,4 +381,28 @@ describe('PackingListsService', () => {
       NotFoundException,
     );
   });
+
+  it('findAll does not include unassociated Partner on SalesContractShipment', async () => {
+    await service.findAll({ page: 1, limit: 10 } as any, { companyId: 1 });
+
+    expect(mockPackingListModel.findAndCountAll).toHaveBeenCalledTimes(1);
+    const callArgs = mockPackingListModel.findAndCountAll.mock.calls[0][0];
+    const salesContractInclude = callArgs.include.find(
+      (inc: any) => inc.as === 'salesContract',
+    );
+    const shipmentInclude = callArgs.include.find(
+      (inc: any) => inc.as === 'shipment',
+    );
+
+    expect(salesContractInclude.include).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ as: 'seller' }),
+      ]),
+    );
+    expect(shipmentInclude.include).not.toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ as: 'seller' }),
+      ]),
+    );
+  });
 });
