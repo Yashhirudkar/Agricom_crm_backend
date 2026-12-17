@@ -1,4 +1,5 @@
 import { ShipmentService } from './shipment.service';
+import { ShipmentStuffing } from './models/shipment-stuffing.model';
 import { Op } from 'sequelize';
 
 describe('ShipmentService - Pending and Executed Tabs', () => {
@@ -676,6 +677,61 @@ describe('ShipmentService - Pending and Executed Tabs', () => {
         'Select Dispatch (Yes or No) for every container or truck before completing stuffing.',
       );
       expect(mockSequelize.transaction).not.toHaveBeenCalled();
+    });
+
+    it('preserves three decimal places for actualLoadingWeight when saving stuffing execution', async () => {
+      const columnMeta = Reflect.getMetadata(
+        'sequelize:attributes',
+        ShipmentStuffing.prototype,
+      );
+      expect(String(columnMeta?.actualLoadingWeight?.type)).toContain('(12, 3)');
+
+      const savedPayloads: any[] = [];
+      const mockRecord = {
+        id: 77,
+        update: jest.fn(async (payload: any) => {
+          savedPayloads.push(payload);
+          return mockRecord;
+        }),
+      };
+      jest.spyOn(service, 'assertCanModifyStuffing').mockResolvedValue({
+        allowed: true,
+        isCompleted: true,
+        isOverride: true,
+        isOneTimeEdit: false,
+      });
+      mockShipmentModel.findByPk.mockResolvedValue({
+        id: 57,
+        companyId: 1,
+        salesContractId: 10,
+        quantity: 22.667,
+        cargoReadyConfirmed: true,
+        status: 'Executed',
+        save: jest.fn().mockResolvedValue(undefined),
+      });
+      mockStuffingModel.findOrCreate = jest
+        .fn()
+        .mockResolvedValue([mockRecord, false]);
+      mockSequelize.transaction.mockImplementation((callback: any) =>
+        callback({ LOCK: { UPDATE: 'UPDATE' } }),
+      );
+
+      await service.saveStuffingExecution(57, {
+        action: 'draft',
+        loadingDate: '2026-11-25',
+        actualLoadingWeight: 22.667,
+        grossWeight: 23.066,
+        netWeight: 22.667,
+        loadingStartTime: '11:30',
+        loadingEndTime: '14:30',
+        dispatchMode: 'truck',
+        trucks: [{ truckNo: 'K723MBZ', mobile: '28871819', dispatch: 'YES' }],
+      });
+
+      expect(savedPayloads).toHaveLength(1);
+      expect(savedPayloads[0].actualLoadingWeight).toBe(22.667);
+      expect(savedPayloads[0].grossWeight).toBe(23.066);
+      expect(savedPayloads[0].netWeight).toBe(22.667);
     });
   });
 

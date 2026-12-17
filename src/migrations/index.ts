@@ -45,6 +45,7 @@ import * as phase44 from './phase-44-performance-indexes';
 import * as phase45 from './phase-45-proforma-invoice-payment-breakdown';
 import * as phase46 from './phase-46-sales-contract-advance-percentage';
 import * as phase47 from './phase-47-leave-handover-approval';
+import * as phase48 from './phase-48-shipment-stuffing-actual-loading-weight-precision';
 
 export interface MigrationPhase {
   phase: string;
@@ -105,4 +106,5 @@ export const ALL_PHASES: MigrationPhase[] = [
   phase45,
   phase46,
   phase47,
+  phase48,
 ];
