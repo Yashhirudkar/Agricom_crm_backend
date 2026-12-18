@@ -366,7 +366,7 @@ describe('PackingListsService', () => {
     );
   });
 
-  it('findOne throws NotFoundException for cross-company tenant access or missing record', async () => {
+  it('findOne throws NotFoundException for cross-company tenant access or missing record, but allows super_admin', async () => {
     mockPackingListModel.findByPk.mockResolvedValueOnce(null);
     await expect(service.findOne(999, { companyId: 1 })).rejects.toThrow(
       NotFoundException,
@@ -380,6 +380,85 @@ describe('PackingListsService', () => {
     await expect(service.findOne(601, { companyId: 1 })).rejects.toThrow(
       NotFoundException,
     );
+
+    mockPackingListModel.findByPk.mockResolvedValueOnce({
+      id: 601,
+      companyId: 2,
+      get: () => ({ id: 601, companyId: 2 }),
+    });
+    const superAdminRes: any = await service.findOne(601, {
+      companyId: 1,
+      type: 'super_admin',
+    });
+    expect(superAdminRes.id).toBe(601);
+  });
+
+  it('allows super_admin to update, regenerate, and remove packing lists even when locked by an Export Invoice', async () => {
+    const mockLockService: any = {
+      assertUnlockedByInvoice: jest
+        .fn()
+        .mockRejectedValue(
+          new Error('Packing List cannot be modified after Invoice generation.'),
+        ),
+      getLockedShipmentMap: jest.fn().mockResolvedValue(new Map()),
+    };
+    const mockLockedPl: any = {
+      id: 701,
+      packingListNumber: 'PL-030-SC50',
+      companyId: 1,
+      salesContractId: 50,
+      shipmentId: 21,
+      status: 'Draft',
+      metadata: { shipmentIds: [21] },
+      get: () => ({
+        id: 701,
+        packingListNumber: 'PL-030-SC50',
+        companyId: 1,
+        salesContractId: 50,
+        shipmentId: 21,
+        status: 'Draft',
+        metadata: { shipmentIds: [21] },
+      }),
+      update: jest.fn().mockResolvedValue(true),
+      destroy: jest.fn().mockResolvedValue(true),
+    };
+    mockPackingListModel.findByPk.mockResolvedValue(mockLockedPl);
+
+    const lockedService = new PackingListsService(
+      mockPackingListModel,
+      mockShipmentModel,
+      mockContractModel,
+      mockStuffingModel,
+      mockExportInvoicesService,
+      mockPackingListNumberService,
+      mockSignatureProvider,
+      mockStuffingGroupModel,
+      mockStuffingGroupItemModel,
+      mockPackingListStuffingGroupModel,
+      mockLockService,
+    );
+
+    const superAdminUser = { id: 1, companyId: 1, type: 'super_admin' };
+
+    await lockedService.update(701, { remarks: 'Super Admin Edit' } as any, superAdminUser);
+    expect(mockLockedPl.update).toHaveBeenCalled();
+
+    await lockedService.regenerate({ id: 701 }, superAdminUser);
+    expect(mockLockedPl.update).toHaveBeenCalledTimes(2);
+
+    const delRes = await lockedService.remove(701, superAdminUser);
+    expect(delRes.success).toBe(true);
+    expect(mockLockedPl.destroy).toHaveBeenCalledTimes(1);
+    expect(mockLockService.assertUnlockedByInvoice).not.toHaveBeenCalled();
+
+    await expect(
+      lockedService.update(701, { remarks: 'Normal Edit' } as any, {
+        id: 2,
+        companyId: 1,
+        type: 'user',
+      }),
+    ).rejects.toThrow('Packing List cannot be modified after Invoice generation.');
+    expect(mockLockService.assertUnlockedByInvoice).toHaveBeenCalledTimes(1);
   });
 
   it('findAll does not include unassociated Partner on SalesContractShipment', async () => {

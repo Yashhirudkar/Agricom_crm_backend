@@ -3642,7 +3642,6 @@ export class ShipmentService {
       shipments,
       isRailMode,
       normalizedTrucks,
-      excludedShipmentIds,
       transaction,
     } = params;
 
@@ -3746,8 +3745,6 @@ export class ShipmentService {
         );
       }
 
-      const wagonNumbers: string[] = [];
-      const seenWagons = new Set<string>();
       for (let i = 0; i < normalizedTrucks.length; i++) {
         const row = normalizedTrucks[i];
         const rawWagonNumber = String(
@@ -3756,63 +3753,6 @@ export class ShipmentService {
         if (!rawWagonNumber) {
           throw new BadRequestException(
             `Wagon Number cannot be blank (row ${i + 1}). Please enter a Wagon Number for every wagon before completing stuffing.`,
-          );
-        }
-        const upperWagon = rawWagonNumber.toUpperCase();
-        if (seenWagons.has(upperWagon)) {
-          throw new BadRequestException(
-            `Duplicate Wagon Number "${rawWagonNumber}" is not allowed within the same stuffing execution.`,
-          );
-        }
-        seenWagons.add(upperWagon);
-        wagonNumbers.push(upperWagon);
-      }
-
-      if (
-        wagonNumbers.length > 0 &&
-        typeof this.stuffingModel?.findAll === 'function'
-      ) {
-        for (const wNum of [...wagonNumbers].sort()) {
-          if (typeof this.sequelize?.query === 'function') {
-            await this.sequelize.query(
-              'SELECT pg_advisory_xact_lock(hashtext(:lockKey))',
-              {
-                replacements: { lockKey: `wagon:${wNum}` },
-                transaction,
-              },
-            );
-          }
-        }
-        const escapedWagons = wagonNumbers
-          .map((w) => this.formatSqlStringLiteral(w))
-          .join(', ');
-        const otherStuffings = await this.stuffingModel.findAll({
-          where: {
-            shipmentId: { [Op.notIn]: excludedShipmentIds },
-            [Op.and]: Sequelize.literal(
-              `EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE("ShipmentStuffing"."trucks", '[]'::jsonb)) AS elem WHERE UPPER(BTRIM(COALESCE(elem->>'wagonNumber', elem->>'mobile', ''))) IN (${escapedWagons}))`,
-            ),
-          },
-          attributes: ['id', 'shipmentId', 'trucks'],
-          transaction,
-        });
-        const existingWagons = new Set(
-          (otherStuffings || []).flatMap((st: any) =>
-            (Array.isArray(st?.trucks) ? st.trucks : [])
-              .map((t: any) =>
-                String(t?.wagonNumber ?? t?.mobile ?? '')
-                  .trim()
-                  .toUpperCase(),
-              )
-              .filter(Boolean),
-          ),
-        );
-        const dupExternal = wagonNumbers.find((wNum) =>
-          existingWagons.has(wNum),
-        );
-        if (dupExternal) {
-          throw new BadRequestException(
-            `Wagon Number "${dupExternal}" is already assigned to another stuffing job.`,
           );
         }
       }

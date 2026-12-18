@@ -273,7 +273,7 @@ describe('P0 Wagon Flow Fixes (Invoice Lock Cascade, Audit Log, Mapping, Cancell
       ).rejects.toThrow('Freight cannot be changed after Invoice generation.');
     });
 
-    it('rejects Rail stuffing completion when Wagon Number is blank, duplicated, or Freight/Logistics is missing', async () => {
+    it('rejects Rail stuffing completion when Wagon Number is blank or Freight/Logistics is missing, and allows shared Wagon Numbers', async () => {
       const tx = { LOCK: { UPDATE: 'UPDATE' } };
       const shipmentRecord: any = {
         id: 21,
@@ -354,14 +354,35 @@ describe('P0 Wagon Flow Fixes (Invoice Lock Cascade, Audit Log, Mapping, Cancell
         shipService.saveStuffingExecution(21, completePayload, { id: 1, companyId: 1 }),
       ).rejects.toThrow('Wagon Number cannot be blank (row 1).');
 
-      // 4. Duplicate Wagon Numbers in same stuffing
+      // 4. Shared / same Wagon Number across rows and shipments is allowed
+      const sharedRecord = {
+        id: 701,
+        shipmentId: 21,
+        stuffingStatus: 'Completed',
+        update: jest.fn().mockResolvedValue(true),
+      };
+      const sharedFindOrCreate = jest.fn().mockResolvedValue([sharedRecord, true]);
+      (shipService as any).stuffingModel.findOrCreate = sharedFindOrCreate;
+      (shipService as any).stuffingModel.findAll = jest.fn().mockResolvedValue([
+        {
+          id: 700,
+          shipmentId: 20,
+          trucks: [{ truckNo: 'WGN-00', wagonNumber: '28071819', mobile: '28071819' }],
+        },
+      ]);
+      (shipService as any).purchaseContractService = {
+        ensureExists: jest.fn().mockResolvedValue(true),
+      };
+      shipmentRecord.save = jest.fn().mockResolvedValue(true);
       completePayload.trucks = [
-        { truckNo: 'WGN-01', driver: 'Wagon A', mobile: 'BOXN-777', dispatch: 'Yes' },
-        { truckNo: 'WGN-02', driver: 'Wagon B', mobile: 'boxn-777', dispatch: 'Yes' },
+        { truckNo: 'WGN-01', driver: 'Wagon A', mobile: '28071819', dispatch: 'Yes' },
+        { truckNo: 'WGN-02', driver: 'Wagon B', mobile: '28071819', dispatch: 'Yes' },
       ];
       await expect(
         shipService.saveStuffingExecution(21, completePayload, { id: 1, companyId: 1 }),
-      ).rejects.toThrow('Duplicate Wagon Number "boxn-777"');
+      ).resolves.toBeDefined();
+      expect(sharedFindOrCreate).toHaveBeenCalledTimes(1);
+      expect(sharedRecord.update).toHaveBeenCalledTimes(1);
     });
   });
 });

@@ -181,7 +181,12 @@ export class PackingListsController {
    * Temporary upload for signature image
    */
   @Post('upload-signature')
-  @RequireAnyPermission('packing_list:create', 'packing_list:update')
+  @RequireAnyPermission(
+    'packing_list:create',
+    'packing_list:update',
+    'packing_list:view',
+    'shipments:view',
+  )
   @UseInterceptors(FileInterceptor('file'))
   async uploadSignature(@UploadedFile() file: Express.Multer.File) {
     if (!file) {
@@ -195,7 +200,12 @@ export class PackingListsController {
    * Temporary upload for stamp image
    */
   @Post('upload-stamp')
-  @RequireAnyPermission('packing_list:create', 'packing_list:update')
+  @RequireAnyPermission(
+    'packing_list:create',
+    'packing_list:update',
+    'packing_list:view',
+    'shipments:view',
+  )
   @UseInterceptors(FileInterceptor('file'))
   async uploadStamp(@UploadedFile() file: Express.Multer.File) {
     if (!file) {
@@ -236,7 +246,13 @@ export class PackingListsController {
    * Lists Packing Lists
    */
   @Get()
-  @RequireAnyPermission('packing_list:view', 'shipments:view')
+  @RequireAnyPermission(
+    'packing_list:view',
+    'packing_list:update',
+    'packing_list:print',
+    'packing_list:download',
+    'shipments:view',
+  )
   async findAll(@Query() query: QueryPackingListDto, @Req() req: any) {
     return this.service.findAll(query, this.resolveUserContext(req));
   }
@@ -247,6 +263,7 @@ export class PackingListsController {
   @Get(':id')
   @RequireAnyPermission(
     'packing_list:view',
+    'packing_list:update',
     'packing_list:print',
     'packing_list:download',
     'shipments:view',
@@ -271,7 +288,12 @@ export class PackingListsController {
    * Updates a Packing List
    */
   @Put(':id')
-  @RequireAnyPermission('packing_list:update', 'packing_list:create')
+  @RequireAnyPermission(
+    'packing_list:update',
+    'packing_list:create',
+    'packing_list:view',
+    'shipments:view',
+  )
   async update(
     @Param('id', ParseIntPipe) id: number,
     @Body() dto: UpdatePackingListDto,

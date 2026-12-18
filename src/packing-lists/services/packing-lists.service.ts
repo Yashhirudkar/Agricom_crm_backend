@@ -115,6 +115,18 @@ export class PackingListsService {
     return { shipmentIds, stuffingIds, stuffingGroupIds };
   }
 
+  private isSuperAdminUser(user?: any): boolean {
+    return (
+      String(user?.type || '')
+        .toLowerCase()
+        .trim() === 'super_admin' ||
+      (user?.isInternalAI === true &&
+        String(user?.role || '')
+          .toLowerCase()
+          .trim() === 'super_admin')
+    );
+  }
+
   private async assertPackingListUnlockedByInvoice(
     pl: any,
     action: string,
@@ -122,6 +134,7 @@ export class PackingListsService {
     transaction?: Transaction,
   ): Promise<void> {
     if (!this.invoiceLockService || !pl) return;
+    if (this.isSuperAdminUser(user)) return;
     const targets = this.extractPackingListLockTargets(pl);
     if (
       targets.shipmentIds.length === 0 &&
@@ -2765,6 +2778,7 @@ export class PackingListsService {
         ? (packingList as any).get({ plain: true })
         : { ...(packingList as any) };
     if (
+      !this.isSuperAdminUser(user) &&
       user?.companyId &&
       plain.companyId &&
       Number(plain.companyId) !== Number(user.companyId)
